@@ -7,7 +7,7 @@
  * 不需要真实凭据，不花钱：`node tests/harness.mjs`
  */
 
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1012,6 +1012,72 @@ console.log('\n== 端口被占用时给提示、不自动换 ==')
   const again = await retry.ready
   check('端口空出后能监听', again.listening === true, JSON.stringify(again))
   await retry.close()
+}
+
+console.log('\n== 局域网分享 ==')
+{
+  /*
+   * 用户要求：能把 API 分享给局域网其他设备。
+   *
+   * 验证的是**边界**而不只是功能：
+   *   - 默认不开（监听局域网是安全边界的扩大，得用户显式选择）
+   *   - 开了之后给的地址是本机局域网 IP，不是 127.0.0.1
+   *   - 管理接口仍然只认 loopback —— 局域网设备改不了配置
+   */
+  const { isPrivateAddress, lanAddresses } = await import('../src/network.js')
+  const { hostFor, HOST_ALL, HOST_LOOPBACK } = await import('../src/listener.js')
+
+  /* 默认关闭。 */
+  const off = await adminGet('/state')
+  check('默认不开放局域网', off.body.lan?.enabled === false, JSON.stringify(off.body.lan?.enabled))
+  check('默认绑回环', hostFor(false) === HOST_LOOPBACK, hostFor(false))
+  check('开启后绑所有网卡', hostFor(true) === HOST_ALL, hostFor(true))
+
+  /* 私有网段判定。 */
+  check('识别 192.168', isPrivateAddress('192.168.31.107') === true)
+  check('识别 10.x', isPrivateAddress('10.0.0.5') === true)
+  check('识别 172.16-31', isPrivateAddress('172.20.144.1') === true)
+  check('拒绝 8.8.8.8', isPrivateAddress('8.8.8.8') === false)
+  check('拒绝 198.18 保留段', isPrivateAddress('198.18.0.1') === false)
+  check('拒绝乱码', isPrivateAddress('not-an-ip') === false)
+
+  /*
+   * 地址探测：装了代理软件时 TUN 网卡会把 198.18.x 捧成默认路由，那个地址
+   * 局域网设备连不上。lanAddresses 必须过滤掉它。
+   */
+  const addresses = await lanAddresses()
+  check('不返回保留段', !addresses.some((address) => address.startsWith('198.18.')), JSON.stringify(addresses))
+  check('返回的都是私有地址', addresses.every((address) => isPrivateAddress(address)), JSON.stringify(addresses))
+
+  /* 开关接口只接受布尔值。 */
+  for (const bad of ['true', 1, null, 'yes']) {
+    const response = await adminPost('/config/allow-lan', { allowLan: bad })
+    check(`拒绝非布尔值 ${JSON.stringify(bad)}`, response.status === 400, String(response.status))
+  }
+
+  /* 管理接口的 loopback 闸门：伪装成远程来源要被挡。 */
+  const remote = await new Promise((resolve) => {
+    const payload = JSON.stringify({ port: 8790 })
+    const request = httpRequest({
+      host: '127.0.0.1',
+      port: new URL(ADMIN).port || 80,
+      path: '/plugins/dsh-connect-workbuddy-gateway/config/allow-lan',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        /* 伪造成从局域网来的请求。 */
+        Host: '192.168.31.107:12666',
+      },
+    }, (res) => {
+      let body = ''
+      res.on('data', (chunk) => { body += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    request.on('error', () => resolve({ status: 0, body: '' }))
+    request.end(payload)
+  })
+  check('非 loopback Host 被拒', remote.status === 403, `status=${remote.status}`)
 }
 
 console.log('\n== OpenAI Chat 流式 + 工具 ==')

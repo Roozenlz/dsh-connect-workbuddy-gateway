@@ -38,7 +38,8 @@ import { allAccounts } from './accounts.js'
 import { regionOfProvider, providerOfRegion } from './resolve.js'
 import { describeEndpoints, stripApiPrefix } from './endpoints.js'
 import { allPoolHealth, poolStateMtime } from './health.js'
-import { startListener, describeListenError, isValidPort } from './listener.js'
+import { startListener, describeListenError, isValidPort, hostFor, HOST_ALL } from './listener.js'
+import { lanAddresses } from './network.js'
 
 const PREFIX = '/workbuddy-gateway'
 const ADMIN_PREFIX = '/plugins/dsh-connect-workbuddy-gateway'
@@ -91,6 +92,7 @@ export function registerRoutes(ctx, env) {
    */
   const listener = startListener({
     port: env.config.port,
+    host: hostFor(env.config.allowLan),
     handler: (req, res) => dispatchApi(req, res, ctx, env),
     logger: ctx.logger,
   })
@@ -349,6 +351,34 @@ async function dispatchAdmin(req, res, ctx, env) {
       })
       return
     }
+    if (method === 'POST' && path === '/config/allow-lan') {
+      /*
+       * 开关局域网访问。
+       *
+       * 这是**安全边界的变更**，所以只接受 loopback 调用（本函数入口已有闸门），
+       * 并且要求显式传布尔值 —— 不靠「真值即开」，免得一次误会性的 `"false"`
+       * 把网关对着整个网段打开。
+       */
+      const body = await readJsonBody(req)
+      if (typeof body?.allowLan !== 'boolean') {
+        sendJson(res, 400, { error: 'allowLan must be true or false' })
+        return
+      }
+      const saved = await savePluginConfig(ctx, env, { allowLan: body.allowLan }, 'allowLan')
+      if (saved.ok !== true) {
+        sendJson(res, saved.status, saved.error)
+        return
+      }
+      sendJson(res, 200, {
+        ok: true,
+        allowLan: body.allowLan,
+        via: saved.via,
+        note: body.allowLan
+          ? 'the gateway rebinds to all interfaces; other devices still need an API key, and the settings routes stay loopback-only'
+          : 'the gateway rebinds to 127.0.0.1; other devices can no longer reach it',
+      })
+      return
+    }
     if (method === 'POST' && path === '/config/port') {
       /*
        * 改监听端口。
@@ -432,6 +462,20 @@ async function adminState(ctx, env) {
   /* 勾选界面的候选：全量目录 × 每个**可用**账号。 */
   const available = await catalogForSettings(env, accounts, usable)
 
+  /*
+   * 局域网访问时要额外给出「别的设备该填什么」。
+   *
+   * 只有真在监听所有网卡时才去探测地址 —— 没开这个功能就不该多做一次网络
+   * 探测，也不用给用户一堆无关的 IP。
+   */
+  const allowLan = env.config.allowLan === true
+  const lan = allowLan
+    ? {
+      enabled: true,
+      addresses: await lanAddresses(),
+    }
+    : { enabled: false, addresses: [] }
+
   return {
     origin,
     /*
@@ -448,8 +492,22 @@ async function adminState(ctx, env) {
      */
     listener: {
       port: env.config.port,
+      host: env.listener?.host ?? hostFor(allowLan),
       listening: env.listener?.listening === true,
       ...(env.listener?.error === undefined ? {} : { error: env.listener.error }),
+    },
+    /*
+     * 局域网分享信息。
+     *
+     * `addresses` 已按「用户大概想要哪个」排序，第一项拿来做示例地址。
+     * 开了但一个地址都探测不到时（没连网络），界面要提示用户自己填。
+     */
+    lan: {
+      ...lan,
+      /* 别的设备该用的完整地址；没开或没地址时为 null。 */
+      endpoints: lan.addresses.length === 0
+        ? []
+        : describeEndpoints(`http://${lan.addresses[0]}:${env.config.port}`).endpoints,
     },
     paths: configPathOf(env),
     providers: env.providers().map((provider) => ({

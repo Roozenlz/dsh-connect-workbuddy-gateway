@@ -43,11 +43,27 @@ export function describeListenError(error, port) {
   return `监听 ${port} 失败：${error instanceof Error ? error.message : String(error)}`
 }
 
+/** 只监听本机回环。默认值。 */
+export const HOST_LOOPBACK = '127.0.0.1'
+/** 监听所有网卡（含局域网）。 */
+export const HOST_ALL = '0.0.0.0'
+
+/**
+ * 决定绑哪个地址。
+ *
+ * @param lan 是否允许局域网访问
+ * @returns 绑定的 host
+ */
+export function hostFor(lan) {
+  return lan === true ? HOST_ALL : HOST_LOOPBACK
+}
+
 /**
  * 启动网关监听。
  *
  * @param options 配置
  * @param options.port 端口
+ * @param options.host 绑定地址；默认 `127.0.0.1`（仅本机）
  * @param options.handler `(req, res) => void`，与 webServer 的 handler 同形
  * @param options.logger 宿主 logger
  * @returns `{ state, ready, close }`
@@ -55,9 +71,10 @@ export function describeListenError(error, port) {
  *   - `ready`：等到出结果（成功或失败）才 resolve，不会 reject
  *   - `close`：关掉监听
  */
-export function startListener({ port, handler, logger }) {
+export function startListener({ port, host = HOST_LOOPBACK, handler, logger }) {
   const state = {
     port,
+    host,
     listening: false,
     error: undefined,
   }
@@ -86,10 +103,11 @@ export function startListener({ port, handler, logger }) {
       logger?.warn?.(`workbuddy-gateway: ${state.error}`)
       resolve(state)
     })
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, host, () => {
       state.listening = true
       state.error = undefined
-      logger?.info?.(`workbuddy-gateway: gateway listening on http://127.0.0.1:${port}`)
+      const where = host === HOST_ALL ? `on all interfaces (LAN reachable), port ${port}` : `on http://127.0.0.1:${port}`
+      logger?.info?.(`workbuddy-gateway: gateway listening ${where}`)
       resolve(state)
     })
   })

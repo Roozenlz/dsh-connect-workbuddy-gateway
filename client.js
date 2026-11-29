@@ -81,6 +81,21 @@ window.__ModuleLoader__.load({
         portRange: '填 1–65535 之间的整数。改动后下游应用的 base URL 也要跟着改。',
         portBusy: '端口被占用',
         portBusyHint: '换一个端口后保存。网关不会自己换端口，因为那样 base URL 会变。',
+        /* 局域网分享 */
+        lan: '局域网访问',
+        lanHint: '打开后同一网段的其他设备（手机、平板、另一台电脑）可以用本机 IP 调用这套 API。',
+        lanOff: '未开启（只有本机能访问）',
+        lanOn: '已开启',
+        lanEnable: '允许局域网访问',
+        lanDisable: '关闭局域网访问',
+        lanAddresses: '本机局域网地址',
+        lanNoAddress: '没探测到局域网地址 —— 检查这台机器是否连着网络，或自己查一下本机 IP。',
+        lanEndpoints: '其他设备填这些地址',
+        lanCopy: '复制',
+        lanWarn: '开启后同一网段的设备都能访问这个端口。它们仍然需要 API key，设置页接口也只接受本机请求（它们改不了配置、看不到 key）。',
+        lanChanged: '已保存，插件会重新加载',
+        lanChoose: '有多个地址时选「其他设备能 ping 通本机」的那个。',
+        lanKeyHint: '把 key 发给别人等于把额度分给他用 —— 按需新建一把只勾必要模型的 key。',
         selected: '已选',
         noneSelected: '还没有勾选任何模型，这把 key 暂时不能用。',
         willExpose: '客户端会看到',
@@ -161,6 +176,21 @@ window.__ModuleLoader__.load({
         portRange: 'An integer from 1 to 65535. Downstream apps need their base URL updated after a change.',
         portBusy: 'Port in use',
         portBusyHint: 'Pick another port and save. The gateway will not move on its own, because that would change the base URL.',
+        /* LAN sharing */
+        lan: 'LAN access',
+        lanHint: 'When on, other devices on the same network (phone, tablet, another computer) can call this API using this machine\'s IP.',
+        lanOff: 'Off (this machine only)',
+        lanOn: 'On',
+        lanEnable: 'Allow LAN access',
+        lanDisable: 'Turn off LAN access',
+        lanAddresses: 'This machine\'s LAN addresses',
+        lanNoAddress: 'No LAN address detected - check the machine is on a network, or look up its IP yourself.',
+        lanEndpoints: 'Other devices use these',
+        lanCopy: 'Copy',
+        lanWarn: 'With this on, anything on the same network can reach this port. They still need an API key, and the settings routes stay loopback-only, so they cannot change configuration or read keys.',
+        lanChanged: 'Saved; the plugin reloads to apply it',
+        lanChoose: 'With several addresses, pick the one other devices can ping.',
+        lanKeyHint: 'Handing over a key means handing over your quota - create a key that only ticks the models that person needs.',
         selected: 'selected',
         noneSelected: 'No models ticked yet, so this key cannot be used.',
         willExpose: 'The client will see',
@@ -883,6 +913,93 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ── 局域网分享 ─────────────────────────────────────────────────── */
+
+    /**
+     * 局域网访问卡片。
+     *
+     * 这个开关扩大的是**网络可达范围**，所以界面上把代价写清楚：仍然要 API key，
+     * 设置页仍然只接受本机请求。另外直接把「其他设备该填什么地址」算出来给出，
+     * 而不是让用户自己去 ipconfig 里翻。
+     */
+    function LanCard({ state, t, onToggle }) {
+      const lan = state?.lan ?? {}
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [saved, setSaved] = useState(false)
+
+      const enabled = lan.enabled === true
+      const addresses = Array.isArray(lan.addresses) ? lan.addresses : []
+      const endpoints = Array.isArray(lan.endpoints) ? lan.endpoints : []
+
+      const flip = async () => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onToggle(!enabled)
+          setSaved(true)
+          setTimeout(() => setSaved(false), 4000)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'wbg-card wbg-card-soft' },
+        h('div', { className: 'wbg-row' },
+          h('strong', { className: 'wbg-sec-title' }, t.lan),
+          h('span', {
+            className: enabled ? 'wbg-badge wbg-badge-ok' : 'wbg-badge',
+          }, enabled ? t.lanOn : t.lanOff),
+          h('span', { className: 'wbg-spacer' }),
+          h('button', {
+            type: 'button',
+            className: enabled ? 'wbg-btn' : 'wbg-btn wbg-btn-primary',
+            onClick: flip,
+            disabled: busy,
+          }, enabled ? t.lanDisable : t.lanEnable),
+        ),
+
+        h('p', { className: 'wbg-hint' }, t.lanHint),
+        h('p', { className: 'wbg-warn' }, t.lanWarn),
+
+        /* 开着但没有地址：要么没联网，要么全是不该用的保留段。 */
+        enabled && addresses.length === 0
+          ? h('div', { className: 'wbg-alert wbg-alert-warn' },
+            h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+            h('span', { className: 'wbg-alert-body' }, t.lanNoAddress))
+          : null,
+
+        enabled && addresses.length > 0
+          ? h('div', { className: 'wbg-field' },
+            h('span', null, t.lanAddresses),
+            h('div', { className: 'wbg-chips' },
+              addresses.map((address) => h('span', { key: address, className: 'wbg-chip wbg-mono' }, address)),
+            ),
+            addresses.length > 1 ? h('p', { className: 'wbg-caption' }, t.lanChoose) : null,
+          )
+          : null,
+
+        /* 别的设备直接能抄的地址。 */
+        enabled && endpoints.length > 0
+          ? h('div', { className: 'wbg-field' },
+            h('span', null, t.lanEndpoints),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              endpoints.map((endpoint) => h(EndpointRow, { key: endpoint.id, entry: endpoint, t })),
+            ),
+            h('p', { className: 'wbg-caption' }, t.lanKeyHint),
+          )
+          : null,
+
+        error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+          h('span', { className: 'wbg-alert-body' }, error)),
+
+        saved ? h('p', { className: 'wbg-caption' }, t.lanChanged) : null,
+      )
+    }
+
     /* ── 页面 ───────────────────────────────────────────────────────── */
 
     function GatewaySection() {
@@ -972,6 +1089,17 @@ window.__ModuleLoader__.load({
        */
       const savePort = useCallback(async (port) => {
         await adminPost('/config/port', { port: Number(port) })
+        await reload()
+      }, [reload])
+
+      /*
+       * 开关局域网访问。
+       *
+       * 传布尔值而不是 `!current`：后端只认真正的 `true`/`false`，避免一次
+       * 类型意外把网关对着整个网段打开。
+       */
+      const saveAllowLan = useCallback(async (allowLan) => {
+        await adminPost('/config/allow-lan', { allowLan: allowLan === true })
         await reload()
       }, [reload])
 
@@ -1070,6 +1198,7 @@ window.__ModuleLoader__.load({
         ),
 
         h(PortCard, { state, t, onSave: savePort }),
+        h(LanCard, { state, t, onToggle: saveAllowLan }),
         h(StorageCard, { state, t, onSave: saveDataDir }),
 
         created === undefined ? null : h(SecretDialog, {
