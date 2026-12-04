@@ -17,6 +17,7 @@
 import { networkInterfaces, hostname } from 'node:os'
 import { startResponder, discoverPeers, broadcastAddresses, DEFAULT_DISCOVERY_PORT } from './discovery.js'
 import { createPairingRegistry, PAIR_TTL_MS } from './pairing.js'
+import { LAN_PROVIDER } from './lan-adapter.js'
 import { sendJson, failureOf } from './util.js'
 import { handleChat } from './openai-chat.js'
 import { handleResponses } from './openai-responses.js'
@@ -239,6 +240,40 @@ async function dispatchApi(req, res, ctx, env) {
    * 也是三家鉴权头里唯一能区分调用方的信号。没带就当 OpenAI 处理。
    */
   const wantsAnthropicShape = typeof req.headers['anthropic-version'] === 'string'
+
+  /*
+   * 接收方主动断开时来通知。
+   *
+   * 放在这里而不是 `/pair/*` 那段：它**需要 key 鉴权**（用对方持有的那把），
+   * 而配对接口是按「还没有 key」设计的。也不走协议路由 —— 它不属于任何协议。
+   */
+  if (path === '/peer/disconnect') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: { message: 'use POST', type: 'invalid_request_error', code: 'method_not_allowed' } })
+      return
+    }
+    /*
+     * 只允许断开「通过配对分享出去的」key。自己手动建的 key 不该被远端
+     * 一句话删掉 —— 它可能被别的用途在用。
+     */
+    if (keyEntry.sharedWith === undefined) {
+      sendJson(res, 400, {
+        error: {
+          message: 'this key was not issued through pairing, so it cannot be disconnected remotely',
+          type: 'invalid_request_error',
+          code: 'not_a_shared_key',
+        },
+      })
+      return
+    }
+    const config = readConfig()
+    config.keys = config.keys.filter((entry) => entry.id !== keyEntry.id)
+    writeConfig(config)
+    ctx.logger.info('workbuddy-gateway: a device disconnected; its shared key was removed')
+    sendJson(res, 200, { ok: true, removed: keyEntry.id })
+    return
+  }
+
   try {
     if (route === '/healthz' || route === '/') {
       const info = describeEndpoints(originOf(ctx, env))
@@ -508,8 +543,18 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
 
-      /* 新 key：独立凭据，撤销它不影响源 key。 */
-      const created = makeKey({ label: typeof body?.label === 'string' && body.label.trim() !== '' ? body.label.trim() : 'LAN share' })
+      /*
+       * 新 key：独立凭据，撤销它不影响源 key。
+       *
+       * **标签必须能区分是哪个设备。** 之前固定叫 `LAN share`，结果用户手动建的
+       * key 也叫这个名字时，设置页里出现两条一模一样的「LAN share」—— 撤销时
+       * 点错哪一条完全靠运气，删掉了不该删的那把。现在带上设备名或地址。
+       */
+      const requester = env.pairing?.describe(nonce)
+      const sharedLabel = typeof body?.label === 'string' && body.label.trim() !== ''
+        ? body.label.trim()
+        : defaultShareLabel(requester?.deviceName, requester?.address)
+      const created = makeKey({ label: sharedLabel })
       created.selections = normalizeSelections(picked)
       created.seeded = true
       config.keys.push(created)
@@ -697,13 +742,26 @@ async function dispatchAdmin(req, res, ctx, env) {
        * 广播跨不过路由器、跨不过 AP 隔离、跨不过不同网段 —— 这些失败在接收方
        * 看来都是同一句「没找到」，而原因完全不同，处理方式也不同。所以把能查的
        * 都查一遍，逐条给出结论。
+       *
+       * **同时测 TCP**：UDP 广播被拦但 TCP 通，是 AP 隔离最典型的表现 —— 那种
+       * 情况手动填地址就能用，值得单独指出来。
        */
       const port = env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT
       const addresses = await lanAddresses()
       const found = await discoverPeers({ port, timeoutMs: 1500, logger: ctx.logger })
+      /*
+       * 请求体只读一次 —— 流只能消费一遍，读第二次会拿到空对象。
+       */
+      const body = await readJsonBody(req)
+      const manual = normalizeBaseUrl(typeof body?.baseUrl === 'string' ? body.baseUrl : '')
+
+      /* 若用户手填了地址，顺带测一下 TCP 是否通。 */
+      let reachable
+      if (manual !== undefined) {
+        reachable = await probeTcp(manual, 2500)
+      }
 
       sendJson(res, 200, {
-        /* 本机看到的自己，用来和对方对比"是不是同一个网段"。 */
         localAddresses: addresses,
         broadcastTargets: broadcastAddresses(),
         discoveryPort: port,
@@ -713,10 +771,7 @@ async function dispatchAdmin(req, res, ctx, env) {
           baseUrl: `http://${entry.host}:${entry.httpPort}`,
           name: entry.name,
         })),
-        /*
-         * 逐条结论。`ok` 为 false 的项就是需要处理的那一项 —— 不给一堆数据让人
-         * 自己判断。
-         */
+        ...(manual === undefined ? {} : { manual, reachable }),
         checks: [
           {
             id: 'broadcast-possible',
@@ -729,17 +784,27 @@ async function dispatchAdmin(req, res, ctx, env) {
           {
             id: 'found-any',
             ok: found.length > 0,
-            label: '扫描到了网关',
+            label: '广播扫描到了网关',
             detail: found.length > 0
               ? `找到 ${found.length} 个`
-              : '一个都没找到。常见原因：对方没开「局域网访问」、两台机器不在同一网段、路由器做了 AP 隔离、或对方防火墙拦了 UDP',
+              : '广播一个都没收到。若下面「手动地址」是通的，就是广播被拦（AP 隔离最常见），用手动地址即可',
           },
+          ...(manual === undefined
+            ? []
+            : [{
+              id: 'tcp-reachable',
+              ok: reachable === true,
+              label: `TCP 能连到 ${manual}`,
+              detail: reachable === true
+                ? 'TCP 通，可以直接用这个地址申请接入'
+                : 'TCP 也不通：两台机器不在同一网络，或对方没开网关/被防火墙拦',
+            }]),
         ],
         hints: [
           '两台机器必须在同一个二层网络（同一个路由器的同一网段，例如都是 192.168.31.x）',
           '很多路由器/访客 WiFi 默认开启「AP 隔离」，它会拦掉设备之间的广播 —— 换成主网络再试',
           'Windows 首次开启局域网访问可能需要在防火墙里放行 UDP 8791 与 TCP 8790',
-          '也可以用「手动输入地址」直接连：在接收方填 http://<对方IP>:8790',
+          '广播被拦时直接用手动地址：http://<对方IP>:8790',
         ],
       })
       return
@@ -858,18 +923,40 @@ async function dispatchAdmin(req, res, ctx, env) {
       return
     }
     if (method === 'POST' && path === '/peers/remove') {
+      /*
+       * 接收方断开一台网关。
+       *
+       * **要通知对方。** 只删自己这边的 peer，分享方那边的 key 和分享记录还在，
+       * 界面显示「共享给某某」却没人用了 —— 用户报的就是这个不同步。
+       *
+       * 通知走一次尽力而为的请求：对方可能已经关机、可能撤销了。**通知失败不能
+       * 阻止本地断开**，否则用户会被一台连不上的机器卡住。所以先删本地，再通知。
+       */
       const body = await readJsonBody(req)
       const id = typeof body?.id === 'string' ? body.id : ''
       const before = readPeers()
+      const target = before.find((entry) => entry.id === id)
       const after = before.filter((entry) => entry.id !== id)
       if (after.length === before.length) {
         sendJson(res, 404, { error: `no such peer: ${id}` })
         return
       }
       writePeers(after)
-      sendJson(res, 200, { ok: true, peers: after.map(publicPeer) })
+
+      /* 尽力通知对方：让它在自己那边把这次分享收回。 */
+      let notified = false
+      if (target !== undefined) {
+        notified = await notifyDisconnect(target, ctx.logger)
+      }
+      sendJson(res, 200, {
+        ok: true,
+        peers: after.map(publicPeer),
+        notified,
+        ...(notified ? {} : { note: 'the other device could not be told; revoke the share there if you want it gone' }),
+      })
       return
     }
+
     if (method === 'POST' && path === '/peers/refresh') {
       /* 拉一次某台网关的实时模型清单，顺便把它缓存回 peers。 */
       const body = await readJsonBody(req)
@@ -888,6 +975,39 @@ async function dispatchAdmin(req, res, ctx, env) {
       target.models = result.models
       writePeers(peers)
       sendJson(res, 200, { ok: true, peer: publicPeer(target) })
+      return
+    }
+
+    if (method === 'GET' && path === '/lan/status') {
+      /*
+       * 接收方的接入状态：宿主认识 `workbuddy-lan` 吗、它现在能列出哪些模型。
+       *
+       * 这是「设置页能看到模型、会话里却没有」这类问题的判断依据 —— 两种情况
+       * 各有明确原因，看一眼就知道该修哪。
+       */
+      const llm = ctx.get('llm')
+      const providers = llm === undefined ? [] : llm.listProviders().map((entry) => entry.id)
+      const registered = providers.includes(LAN_PROVIDER)
+      let models = []
+      let error
+      if (registered) {
+        try {
+          models = (await llm.listModels(LAN_PROVIDER)).map((model) => ({ id: model.id, name: model.name }))
+        } catch (caught) {
+          error = caught instanceof Error ? caught.message : String(caught)
+        }
+      }
+      const peers = readPeers()
+      sendJson(res, 200, {
+        mode: env.config.mode === 'client' ? 'client' : 'upstream',
+        provider: LAN_PROVIDER,
+        registered,
+        providers,
+        peers: peers.map((peer) => ({ id: peer.id, label: peer.label, baseUrl: peer.baseUrl, models: (peer.models ?? []).length })),
+        models,
+        ...(error === undefined ? {} : { error }),
+        hints: buildLanHints({ mode: env.config.mode, registered, peers, models }),
+      })
       return
     }
 
@@ -1547,6 +1667,112 @@ function publicPeer(peer) {
 }
 
 /**
+ * 测一个网关地址的 TCP 是否可达。
+ *
+ * 用 HTTP 请求而不是裸 TCP 连接：能顺带确认「端口通但上面不是网关」这种情况，
+ * 那是另一个需要区别对待的失败。
+ *
+ * 任何 HTTP 响应（包括 401/404）都算「通」—— 能应答就说明网络是通的。
+ *
+ * @param baseUrl 已规整的网关地址
+ * @param timeoutMs 超时
+ */
+async function probeTcp(baseUrl, timeoutMs = 2500) {
+  try {
+    await fetch(`${baseUrl}/healthz`, { signal: AbortSignal.timeout(timeoutMs) })
+    return true
+  } catch {
+    /*
+     * 走到这里说明连 HTTP 响应都没拿到：DNS 失败、ECONNREFUSED、超时。
+     * 都属于「不通」—— 能应答的服务器至少会返回 401 或 404。
+     */
+    return false
+  }
+}
+
+/**
+ * 接收方断开时通知分享方。
+ *
+ * 用**那把 key 自己的 secret** 认证：它就是这台设备持有的凭据，撤销自己天经地义。
+ * 不需要额外的身份机制。
+ *
+ * 尽力而为：超时短（3 秒）、失败不抛。对方可能已经关机、已经撤销，这些都不该
+ * 阻止本地断开。
+ *
+ * @param peer 要断开的网关
+ * @param logger 日志
+ * @returns 是否通知成功
+ */
+async function notifyDisconnect(peer, logger) {
+  try {
+    const response = await fetch(`${peer.baseUrl}/peer/disconnect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${peer.secret}`,
+      },
+      signal: AbortSignal.timeout(3000),
+    })
+    if (!response.ok) {
+      logger?.info?.(`workbuddy-gateway: the gateway answered ${response.status} to the disconnect notice`)
+      return false
+    }
+    return true
+  } catch (error) {
+    logger?.info?.(`workbuddy-gateway: could not tell the gateway we disconnected: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+
+/**
+ * 「接入的模型为什么没出现在会话里」的逐条判断。
+ *
+ * 三种情况各有明确原因，混在一起只会让人猜：
+ *   1. 不在 client 模式 → 根本没注册 provider
+ *   2. 注册了但一个 peer 都没有 → 还没接入
+ *   3. 有 peer 但模型数为 0 → 接入时的模型清单是空的，刷新一下
+ *
+ * @param input `{ mode, registered, peers, models }`
+ */
+function buildLanHints({ mode, registered, peers, models }) {
+  const hints = []
+  if (mode !== 'client') {
+    hints.push('当前是「从上游插件获取」模式；切到「接入其他设备」后本机才会注册局域网 provider')
+    return hints
+  }
+  if (!registered) {
+    hints.push('provider 没有注册成功，检查日志里有没有 "could not register the LAN provider"')
+    return hints
+  }
+  if (peers.length === 0) {
+    hints.push('还没有接入任何网关；在下方「接入其他设备的网关」里申请一次')
+    return hints
+  }
+  if (models.length === 0) {
+    hints.push('已接入网关但它的模型清单是空的；点该网关的「刷新模型」')
+  }
+  return hints
+}
+
+/**
+ * 分享生成的 key 用来自动命名。
+ *
+ * 目标是**在设置页里一眼能分出来**，所以优先用设备名，其次地址。两者都没有时
+ * 才退成 `LAN share` —— 那种情况说明对方既没报名字、我们也没拿到地址，极少见。
+ *
+ * @param deviceName 对方自报的名字
+ * @param address 服务端看到的对端地址
+ */
+function defaultShareLabel(deviceName, address) {
+  const name = typeof deviceName === 'string' ? deviceName.trim() : ''
+  const host = typeof address === 'string' ? address.trim() : ''
+  if (name !== '' && host !== '') return `共享给 ${name} (${host})`.slice(0, 80)
+  if (name !== '') return `共享给 ${name}`.slice(0, 80)
+  if (host !== '') return `共享给 ${host}`.slice(0, 80)
+  return 'LAN share'
+}
+
+/**
  * 对端地址（去掉 IPv6 映射前缀）。
  *
  * `::ffff:192.168.31.5` 这种是 IPv4 映射到 IPv6 的形式，剥掉前缀用户才认得。
@@ -1912,6 +2138,15 @@ export function originPolicyForTest(origin, env) {
  */
 export function normalizeBaseUrlForTest(value) {
   return normalizeBaseUrl(value)
+}
+
+/**
+ * 测试用入口：分享 key 的自动命名。生产代码不走它。
+ * @param deviceName 对方名字
+ * @param address 对方地址
+ */
+export function defaultShareLabelForTest(deviceName, address) {
+  return defaultShareLabel(deviceName, address)
 }
 
 export { PREFIX, ADMIN_PREFIX, normalizeConfig }

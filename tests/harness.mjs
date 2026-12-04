@@ -1563,6 +1563,95 @@ console.log('\n== 领取失败必须可重试 ==')
   check('网络错误可重试', r3.retryable === true, JSON.stringify(r3))
 }
 
+console.log('\n== 接收方 adapter：模型名编解码 ==')
+{
+  /*
+   * 一个 provider 承载多台网关，模型名里编码 peerId：`<peerId>/<modelId>`。
+   * 这样接入/断开只需改 peers，不用动宿主已注册的 provider 列表。
+   */
+  const { encodeModelId, decodeModelId } = await import('../src/lan-adapter.js')
+
+  check('编码', encodeModelId('peer_1', 'glm-5.3') === 'peer_1/glm-5.3', encodeModelId('peer_1', 'glm-5.3'))
+
+  const decoded = decodeModelId('peer_1/glm-5.3')
+  check('解码 peerId', decoded?.peerId === 'peer_1', JSON.stringify(decoded))
+  check('解码 modelId', decoded?.modelId === 'glm-5.3', JSON.stringify(decoded))
+
+  /* 模型 id 里带 / 时要保留在 modelId 一侧（从第一个 / 处切）。 */
+  const nested = decodeModelId('peer_1/vendor/model')
+  check('模型 id 含斜杠', nested?.modelId === 'vendor/model', JSON.stringify(nested))
+
+  check('没有分隔符返回 undefined', decodeModelId('no-separator') === undefined)
+  check('空串返回 undefined', decodeModelId('') === undefined)
+  check('非字符串返回 undefined', decodeModelId(undefined) === undefined)
+}
+
+console.log('\n== 接收方 adapter：SSE 与流转换 ==')
+{
+  /*
+   * DSH 用 StreamChunk，网关用 OpenAI Chat 的 SSE。这一段是两者之间的翻译，
+   * 错一处就会表现为「回复不完整」或「工具调了但没生效」。
+   */
+  const { readChatSse } = await import('../src/lan-adapter.js')
+
+  const sse = [
+    'data: {"choices":[{"delta":{"content":"你"}}]}',
+    'data: {"choices":[{"delta":{"content":"好"}}]}',
+    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}',
+    'data: [DONE]',
+    '',
+  ].join('\n')
+
+  const events = []
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(sse))
+      controller.close()
+    },
+  })
+  for await (const event of readChatSse(stream)) events.push(event)
+
+  check('解析出 3 个事件（遇 [DONE] 停）', events.length === 3, String(events.length))
+  check('第一个含正文', events[0]?.choices?.[0]?.delta?.content === '你')
+  check('携带 usage', events[2]?.usage?.total_tokens === 7, JSON.stringify(events[2]?.usage))
+
+  /* 分块到达时要能正确拼接（真实网络不会一次给完整包）。 */
+  const piecewise = new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder()
+      controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"A"}}]}\n'))
+      controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"B"}}]}\n'))
+      controller.close()
+    },
+  })
+  const two = []
+  for await (const event of readChatSse(piecewise)) two.push(event)
+  check('分块到达也能解析', two.length === 2, String(two.length))
+  check('两块内容都对', two.map((e) => e.choices[0].delta.content).join('') === 'AB')
+}
+
+console.log('\n== 分享的 key 命名必须能区分设备 ==')
+{
+  /*
+   * 用户报的问题：撤销分享时删错了 key。
+   *
+   * 根因是配对自动生成的 key 固定叫 `LAN share`，而用户手动建的 key 也叫这个
+   * 名字 —— 设置页里两条一模一样，点错哪一条靠运气。现在带设备名与地址。
+   */
+  const { defaultShareLabelForTest } = await import('../src/routes.js')
+  const label = (name, address) => defaultShareLabelForTest(name, address)
+
+  check('名字+地址', label('MacBook', '192.168.31.99').includes('MacBook'), label('MacBook', '192.168.31.99'))
+  check('名字+地址含地址', label('MacBook', '192.168.31.99').includes('192.168.31.99'))
+  check('只有地址', label('', '192.168.31.99') === '共享给 192.168.31.99', label('', '192.168.31.99'))
+  check('只有名字', label('MacBook', '') === '共享给 MacBook', label('MacBook', ''))
+  check('都没有才退成 LAN share', label('', '') === 'LAN share')
+
+  /* 两个不同设备必须产生不同标签，否则仍会点错。 */
+  check('不同设备标签不同', label('A', '192.168.31.5') !== label('B', '192.168.31.6'))
+  check('同名字不同地址也不同', label('Mac', '192.168.31.5') !== label('Mac', '192.168.31.6'))
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

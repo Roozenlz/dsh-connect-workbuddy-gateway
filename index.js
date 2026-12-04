@@ -22,6 +22,8 @@ import { workbuddyProviders } from './src/backend.js'
 import { closeDirect } from './src/direct.js'
 import { readConfig, writeConfig, makeKey, normalizeSelections, configPath, useDataDir } from './src/config.js'
 import { catalogForSettings } from './src/models.js'
+import { LAN_PROVIDER, createLanAdapter } from './src/lan-adapter.js'
+import { readPeers } from './src/peers.js'
 
 export const name = 'workbuddy-gateway'
 
@@ -200,6 +202,47 @@ export function apply(ctx, config) {
       void closeDirect()
     }
   })
+
+  /*
+   * **client 模式：把已接入的网关注册成 DSH 的模型来源。**
+   *
+   * 这是「装上插件就能在会话里用那台机器的模型」的落点。只存 peers 是不够的 ——
+   * 宿主要先认识那个 provider，模型选择器里才会出现它。
+   *
+   * 用的是鸭子类型的 adapter（见 src/lan-adapter.js）：不继承 `LlmAdapter`，
+   * 因为那个类所在的包插件解析不到。注册表只调那几个方法，这样就够了。
+   */
+  if (settings.mode === 'client') {
+    ctx.effect(() => {
+      const llm = ctx.get('llm')
+      if (llm === undefined) {
+        ctx.logger.warn('workbuddy-gateway: no llm service, so shared models cannot be offered')
+        return () => {}
+      }
+      let handle
+      try {
+        handle = llm.registerAdapter([LAN_PROVIDER], createLanAdapter({
+          getPeers: readPeers,
+          logger: ctx.logger,
+        }))
+      } catch (error) {
+        /*
+         * 重复注册（例如插件被热重载两次）不该把整个插件搞崩 —— 那只意味着
+         * 这个 provider 已经有人服务了。
+         */
+        ctx.logger.warn(`workbuddy-gateway: could not register the LAN provider: ${error instanceof Error ? error.message : String(error)}`)
+        return () => {}
+      }
+      ctx.logger.info(`workbuddy-gateway: registered provider "${LAN_PROVIDER}" for shared models`)
+      return () => {
+        try {
+          handle()
+        } catch {
+          /* 已经卸载了 */
+        }
+      }
+    })
+  }
 }
 
 /**

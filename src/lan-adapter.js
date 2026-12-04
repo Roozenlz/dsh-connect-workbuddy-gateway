@@ -1,0 +1,464 @@
+/**
+ * 接收方把「接入的网关」注册成 DSH 的模型来源。
+ *
+ * ## 为什么必须做这一步
+ *
+ * 只把凭据存进 `peers` 是**不够的**：设置页能看到「已接入」，但 DSH 的模型选择器
+ * 里什么都没有 —— 因为宿主根本不认识那个 provider，会话页自然也拿不到模型。
+ *
+ * 用户要的是「装上插件就能在会话里用那台机器的模型」，所以必须：
+ *
+ *   1. `llm.registerAdapter(['workbuddy-lan'], adapter)` —— 让宿主认识这个路由
+ *   2. `adapter.listModels()` 返回远端网关的模型
+ *   3. `adapter.stream()` 把 DSH 的请求转成远端网关的 HTTP 调用，再把 SSE 转回
+ *      `StreamChunk`
+ *
+ * 第 3 步是双向转换：DSH 用 `StreamChunk`，网关用 OpenAI Chat 的 SSE。工具的
+ * 参数分片、思考增量、usage 都要对齐，否则客户端会看到不完整的回复。
+ *
+ * ## 一个 provider 承载多台网关
+ *
+ * 模型名里编码了网关 id（`<peerId>/<modelId>`），所以 `workbuddy-lan` 这一个路由
+ * 可以同时接多台机器。这比「一台机器一个 provider」简单：宿主的 provider 列表
+ * 是静态注册的，而用户可以随时接入/断开。
+ */
+
+/** 接收方统一的 provider 路由名。 */
+export const LAN_PROVIDER = 'workbuddy-lan'
+
+/** 模型名里 peer 与模型的间隔符。`/` 在模型 id 里几乎不出现，且不属于保留字符。 */
+const MODEL_SEPARATOR = '/'
+
+/**
+ * 把一个 peer 的模型名编码成宿主可见的 id。
+ *
+ * @param peerId peer 的 id
+ * @param modelId 远端模型 id
+ */
+export function encodeModelId(peerId, modelId) {
+  return `${peerId}${MODEL_SEPARATOR}${modelId}`
+}
+
+/**
+ * 拆回 `{ peerId, modelId }`。
+ *
+ * 从**第一个**分隔符处切：远端模型 id 里若有 `/`（某些网关会带），要保留在
+ * modelId 里，不能一起切掉。
+ *
+ * @param value 宿主传来的模型 id
+ */
+export function decodeModelId(value) {
+  const text = typeof value === 'string' ? value : ''
+  const at = text.indexOf(MODEL_SEPARATOR)
+  if (at <= 0) return undefined
+  return { peerId: text.slice(0, at), modelId: text.slice(at + 1) }
+}
+
+/**
+ * 造一个 adapter：把 DSH 的调用转到远端网关。
+ *
+ * ## 为什么不继承 `LlmAdapter`
+ *
+ * 宿主约定 `registerAdapter(providers, adapter)` 收一个 `LlmAdapter`，但那是个
+ * **带默认实现的抽象类**，而它所在的包（`@deepseek-ai/dsh-llm-pi-ai`）打在
+ * `app.asar` 里，插件从 profile 的 node_modules 解析不到 —— 上游插件能 import 是
+ * 因为它装在能看见宿主依赖的位置。
+ *
+ * 所以这里用**鸭子类型**：提供一个同名方法的普通对象。注册表只调这些方法，
+ * 不需要真的 `instanceof`。少一层继承，也少一个「安装位置变了就炸」的依赖。
+ *
+ * @param options 配置
+ * @param options.getPeers 返回当前 peers 的函数（每次现读，接入/断开立刻生效）
+ * @param options.logger 日志
+ */
+export function createLanAdapter({ getPeers, logger }) {
+  return {
+    /** 宿主要显示的 provider 名字。 */
+    providerInfo(provider) {
+      return { id: provider, name: 'WorkBuddy（局域网接入）' }
+    },
+
+    /** 重试策略交给宿主默认（不返回自定义策略）。 */
+    providerRetryPolicy() {
+      return undefined
+    },
+
+    imageRequestPricing() {
+      return undefined
+    },
+
+    /** 远端投影会把图片丢掉，所以给一个「不接受图片」的兜底尺寸。 */
+    imageRequestTarget(_provider, _model, image) {
+      return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 }
+    },
+
+    /**
+     * 列出所有已接入网关的模型。
+     *
+     * 用**缓存**而不是每次现拉：DSH 会在很多地方问模型列表，逐次发 HTTP 会让
+     * 会话页卡顿。缓存由接入时的 `models` 以及「刷新模型」按钮更新。
+     */
+    async listModels(provider) {
+      const out = []
+      for (const peer of getPeers()) {
+        for (const model of peer.models ?? []) {
+          out.push({
+            provider,
+            id: encodeModelId(peer.id, model.id),
+            name: model.displayName ?? model.id,
+          })
+        }
+      }
+      return out
+    },
+
+    /** 解析一个模型的元信息。上下文窗口必须给数值，否则长对话会被截断。 */
+    async resolveModel(provider, model) {
+      const found = findPeerModel(getPeers(), model)
+      if (found === undefined) {
+        throw lanError(`this model is no longer available (its gateway was disconnected): ${model}`, 'MODEL_NOT_FOUND', 404)
+      }
+      const { meta } = found
+      const efforts = Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts : []
+      return {
+        provider,
+        id: model,
+        name: meta.displayName ?? meta.id,
+        context: { contextWindow: typeof meta.contextWindow === 'number' ? meta.contextWindow : 128000 },
+        ...(typeof meta.maxTokens === 'number' ? { defaultMaxTokens: meta.maxTokens } : {}),
+        inputModalities: ['text'],
+        ...(efforts.length === 0
+          ? {}
+          : { reasoning: { efforts: efforts.map((effort) => ({ id: effort, name: effort })) } }),
+      }
+    },
+
+    /**
+     * 起一条流。
+     *
+     * 把 DSH 的 `GenerateOptions` 翻成 OpenAI Chat 请求发给远端网关，再把回来的
+     * SSE 翻成 `StreamChunk`。**失败也走 chunk 通道**（terminal error finish），
+     * 不在生成器里抛 —— 与 host-backend.js 同一个理由：调用方先 `break` 时，
+     * 生成器里的 throw 会被吞掉，表现为「流正常结束、错误消失」。
+     */
+    async *stream(options) {
+      const found = findPeerModel(getPeers(), options.model)
+      if (found === undefined) {
+        yield finishError(`the gateway for this model is no longer connected: ${options.model}`)
+        return
+      }
+      const { peer, modelId } = found
+
+      const body = buildChatRequest(modelId, options)
+      let response
+      try {
+        response = await fetch(`${peer.baseUrl}/v1/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${peer.secret}`,
+          },
+          body: JSON.stringify(body),
+          signal: options.signal,
+        })
+      } catch (error) {
+        yield finishError(describeFetchFailure(error))
+        return
+      }
+
+      if (!response.ok) {
+        /* 把远端的错误读出来给用户看，而不是只说「失败了」。 */
+        const text = await response.text().catch(() => '')
+        yield finishError(describeHttpFailure(response.status, text))
+        return
+      }
+      if (response.body === null) {
+        yield finishError('the gateway returned no stream body')
+        return
+      }
+
+      const state = { index: 0, textIndex: -1, reasoningIndex: -1, tools: new Map() }
+      try {
+        for await (const event of readChatSse(response.body)) {
+          for (const chunk of chunksOf(event, state)) yield chunk
+        }
+      } catch (error) {
+        if (options.signal?.aborted === true) {
+          yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'cancelled', code: 'ABORTED' } } }
+          return
+        }
+        yield finishError(describeFetchFailure(error))
+        return
+      }
+
+      /*
+       * 收尾：把还没关的 block 关掉。
+       *
+       * DSH 依赖 `block-end` 才能把工具调用交给执行层；漏掉它，模型「调了工具」
+       * 但会话里什么都没发生。
+       */
+      for (const chunk of closeBlocks(state)) yield chunk
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+}
+
+/**
+ * 在已接入的网关里找一个模型。
+ *
+ * @param peers 当前 peers
+ * @param model 宿主传来的编码后 id
+ * @returns `{ peer, meta, modelId }` 或 undefined
+ */
+function findPeerModel(peers, model) {
+  const decoded = decodeModelId(model)
+  if (decoded === undefined) return undefined
+  const peer = peers.find((entry) => entry.id === decoded.peerId)
+  if (peer === undefined) return undefined
+  const meta = (peer.models ?? []).find((entry) => entry.id === decoded.modelId)
+  if (meta === undefined) return undefined
+  return { peer, meta, modelId: decoded.modelId }
+}
+
+/**
+ * DSH 的 `GenerateOptions` → OpenAI Chat 请求体。
+ *
+ * @param modelId 远端模型 id
+ * @param options 宿主的调用参数
+ */
+export function buildChatRequest(modelId, options) {
+  const messages = []
+  if (typeof options.system === 'string' && options.system !== '') {
+    messages.push({ role: 'system', content: options.system })
+  }
+  for (const message of Array.isArray(options.messages) ? options.messages : []) {
+    if (message.role === 'tool') {
+      messages.push({
+        role: 'tool',
+        tool_call_id: message.toolCallId,
+        content: textOfBlocks(message.content),
+      })
+      continue
+    }
+    if (message.role === 'assistant') {
+      const text = textOfBlocks(message.content)
+      const calls = []
+      for (const block of Array.isArray(message.content) ? message.content : []) {
+        if (block?.type !== 'tool-call') continue
+        calls.push({
+          id: block.id,
+          type: 'function',
+          function: { name: block.name, arguments: block.arguments ?? '{}' },
+        })
+      }
+      messages.push({
+        role: 'assistant',
+        content: text === '' && calls.length > 0 ? null : text,
+        ...(calls.length === 0 ? {} : { tool_calls: calls }),
+      })
+      continue
+    }
+    messages.push({ role: message.role === 'developer' ? 'system' : 'user', content: textOfBlocks(message.content) })
+  }
+
+  return {
+    model: modelId,
+    messages,
+    stream: true,
+    /* 让网关把 usage 一起发回来，DSH 的计费显示要用。 */
+    stream_options: { include_usage: true },
+    ...(Array.isArray(options.tools) && options.tools.length > 0
+      ? {
+        tools: options.tools.map((tool) => ({
+          type: 'function',
+          function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+        })),
+      }
+      : {}),
+    ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+    ...(options.maxTokens === undefined ? {} : { max_tokens: options.maxTokens }),
+    ...(Array.isArray(options.stop) && options.stop.length > 0 ? { stop: options.stop } : {}),
+    ...(options.reasoningEffort === undefined ? {} : { reasoning_effort: options.reasoningEffort }),
+  }
+}
+
+/** 取一段 content 里的纯文本（图片/文件在远端无法投影，丢掉）。 */
+function textOfBlocks(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+/**
+ * 读 OpenAI Chat 的 SSE，产出解析后的事件。
+ *
+ * 逐行处理 `data: {...}`，忽略注释行与空行；`[DONE]` 结束。
+ *
+ * @param body Web ReadableStream
+ */
+export async function* readChatSse(body) {
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const reader = body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let at
+      while ((at = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, at).replace(/\r$/u, '')
+        buffer = buffer.slice(at + 1)
+        const parsed = parseSseLine(line)
+        if (parsed === DONE) return
+        if (parsed !== undefined) yield parsed
+      }
+    }
+    /* 收尾：最后一行可能没有换行。 */
+    const last = parseSseLine(buffer.replace(/\r$/u, ''))
+    if (last !== undefined && last !== DONE) yield last
+  } finally {
+    reader.releaseLock?.()
+  }
+}
+
+const DONE = Symbol('done')
+
+/** 解析一行 SSE。返回 undefined 表示这行没有内容。 */
+function parseSseLine(line) {
+  const text = line.trim()
+  if (text === '' || text.startsWith(':')) return undefined
+  if (!text.startsWith('data:')) return undefined
+  const payload = text.slice(5).trim()
+  if (payload === '[DONE]') return DONE
+  try {
+    return JSON.parse(payload)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 一个 Chat chunk → 若干 `StreamChunk`。
+ *
+ * `state` 记录当前开着的 block：正文、思考、以及每个工具调用各自的 block index。
+ * 工具调用必须按**上游的 `index`** 分开，否则并行调用的参数会串在一起（这个坑在
+ * 网关的 Anthropic 输出那边踩过一次）。
+ */
+function* chunksOf(event, state) {
+  const choice = Array.isArray(event?.choices) ? event.choices[0] : undefined
+  const delta = choice?.delta
+
+  if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content !== '') {
+    if (state.reasoningIndex < 0) {
+      state.reasoningIndex = state.index
+      state.index += 1
+      yield { type: 'block-start', index: state.reasoningIndex, blockType: 'reasoning' }
+    }
+    yield { type: 'reasoning-delta', index: state.reasoningIndex, text: delta.reasoning_content }
+  }
+
+  if (typeof delta?.content === 'string' && delta.content !== '') {
+    if (state.textIndex < 0) {
+      state.textIndex = state.index
+      state.index += 1
+      yield { type: 'block-start', index: state.textIndex, blockType: 'text' }
+    }
+    yield { type: 'text-delta', index: state.textIndex, text: delta.content }
+  }
+
+  for (const call of Array.isArray(delta?.tool_calls) ? delta.tool_calls : []) {
+    const upstream = Number.isInteger(call.index) ? call.index : 0
+    let entry = state.tools.get(upstream)
+    if (entry === undefined) {
+      entry = { index: state.index, id: call.id ?? `call_${upstream}`, name: call.function?.name ?? '', args: '' }
+      state.index += 1
+      state.tools.set(upstream, entry)
+      yield { type: 'block-start', index: entry.index, blockType: 'tool-call' }
+    }
+    if (typeof call.function?.name === 'string' && call.function.name !== '' && entry.name === '') {
+      entry.name = call.function.name
+    }
+    const piece = call.function?.arguments
+    if (typeof piece === 'string' && piece !== '') entry.args += piece
+    yield {
+      type: 'tool-call-delta',
+      index: entry.index,
+      id: entry.id,
+      ...(entry.name === '' ? {} : { name: entry.name }),
+      argumentsDelta: typeof piece === 'string' ? piece : '',
+    }
+  }
+
+  /* usage 只在最后一个 chunk 出现（带 stream_options.include_usage 时）。 */
+  if (event?.usage !== undefined && event.usage !== null) {
+    yield {
+      type: 'usage',
+      usage: {
+        inputTokens: Number(event.usage.prompt_tokens ?? 0),
+        outputTokens: Number(event.usage.completion_tokens ?? 0),
+        ...(event.usage.total_tokens === undefined ? {} : { totalTokens: event.usage.total_tokens }),
+      },
+    }
+  }
+  return
+}
+
+/** 收尾：先关正文/思考，再把每个工具调用整块交出去。 */
+function* closeBlocks(state) {
+  if (state.reasoningIndex >= 0) {
+    yield { type: 'block-end', index: state.reasoningIndex, block: { type: 'reasoning', text: '' } }
+    state.reasoningIndex = -1
+  }
+  if (state.textIndex >= 0) {
+    yield { type: 'block-end', index: state.textIndex, block: { type: 'text', text: '' } }
+    state.textIndex = -1
+  }
+  for (const entry of state.tools.values()) {
+    /* 参数不合法时给 `{}`：交给 DSH 的工具层去报错，比在这里丢掉整个调用好。 */
+    yield {
+      type: 'block-end',
+      index: entry.index,
+      block: { type: 'tool-call', id: entry.id, name: entry.name, arguments: entry.args === '' ? '{}' : entry.args },
+    }
+  }
+  state.tools.clear()
+}
+
+/** 造一个 terminal error finish。 */
+function finishError(message) {
+  return { type: 'finish', reason: { kind: 'error', failure: { message, code: 'LAN_GATEWAY_ERROR' } } }
+}
+
+/** HTTP 失败 → 可读消息（带上远端给的错误文本）。 */
+function describeHttpFailure(status, text) {
+  let detail = text
+  try {
+    const parsed = JSON.parse(text)
+    detail = parsed?.error?.message ?? parsed?.message ?? text
+  } catch {
+    /* 不是 JSON 就原样用 */
+  }
+  const trimmed = String(detail ?? '').slice(0, 300)
+  if (status === 401) return 'the key this device was given is no longer valid; ask for a new share'
+  if (status === 403) return `the gateway refused this device: ${trimmed}`
+  return `the gateway answered ${status}${trimmed === '' ? '' : `: ${trimmed}`}`
+}
+
+/** 网络层失败 → 可读消息。 */
+function describeFetchFailure(error) {
+  if (error?.name === 'AbortError') return 'cancelled'
+  return `cannot reach the gateway: ${error instanceof Error ? error.message : String(error)}`
+}
+
+/** 带 code/status 的错误，与宿主的 LlmError 形状一致。 */
+function lanError(message, code, status) {
+  const error = new Error(message)
+  error.code = code
+  error.status = status
+  return error
+}

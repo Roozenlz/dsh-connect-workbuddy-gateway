@@ -1596,7 +1596,8 @@ window.__ModuleLoader__.load({
         setScanning(true)
         setError(undefined)
         try {
-          setDiag(await onDiagnose())
+          /* 把手填的地址一起送去 —— 它能顺带测 TCP，指出「广播被拦但地址通」。 */
+          setDiag(await onDiagnose(manual.trim()))
         } catch (caught) {
           setError(String(caught.message ?? caught))
         } finally {
@@ -1936,7 +1937,7 @@ window.__ModuleLoader__.load({
         return body?.peers ?? []
       }, [])
 
-      const diagnosePeers = useCallback(async () => adminPost('/peers/diagnose', {}), [])
+      const diagnosePeers = useCallback(async (baseUrl) => adminPost('/peers/diagnose', { baseUrl: baseUrl ?? '' }), [])
 
       const requestPeer = useCallback(async (baseUrl, deviceName) => {
         await adminPost('/peers/request', { baseUrl, deviceName })

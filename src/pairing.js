@@ -159,7 +159,22 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
     }))
   }
 
-  return { request, approve, claim, deny, list }
+  /**
+   * 查一条请求的申请方信息（不改变状态）。
+   *
+   * 给「批准时怎么命名那把 key」用：批准流程要**先**知道是谁，才能建出可区分的
+   * 标签，而不是等 approve 的返回值。
+   *
+   * @param nonce 请求 id
+   * @returns `{ deviceName, address }` 或 undefined
+   */
+  function describe(nonce) {
+    const entry = pending.get(nonce)
+    if (entry === undefined) return undefined
+    return { deviceName: entry.deviceName, address: entry.address }
+  }
+
+  return { request, approve, claim, deny, list, describe }
 }
 
 /**
