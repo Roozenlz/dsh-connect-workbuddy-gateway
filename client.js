@@ -96,6 +96,62 @@ window.__ModuleLoader__.load({
         lanChanged: '已保存，插件会重新加载',
         lanChoose: '有多个地址时选「其他设备能 ping 通本机」的那个。',
         lanKeyHint: '把 key 发给别人等于把额度分给他用 —— 按需新建一把只勾必要模型的 key。',
+        /* 浏览器来源校验 */
+        origin: '网页来源校验',
+        originHint: '网关只认 API key，没有 DSH 的同源检查。这里决定「哪些网页可以调用它」——命令行客户端不发 Origin 头，不受影响。',
+        originCurrent: '当前策略',
+        originUnsafe: '宽松',
+        originSave: '保存策略',
+        originSaved: '已保存，插件会重新加载',
+        originNoOrigin: 'curl、SDK、Codex、Claude Code 这类客户端不发 Origin 头，任何策略下都能正常用。',
+        /* 局域网配对 */
+        pairing: '共享给其他设备',
+        pairingHint: '另一台设备装上本插件后会自动发现这台机器，在这里批准一次即可。',
+        pairingOff: '需要先打开「局域网访问」',
+        pairingNone: '暂无待批准的请求',
+        pairingNoneHint: '让对方在那台设备上点「查找本机的网关」。',
+        pairingFrom: '来自',
+        pairingExpires: '过期于',
+        pairingApprove: '批准并分享',
+        pairingDeny: '拒绝',
+        pairingPickKey: '用哪把 key 的模型分享',
+        pairingPickModels: '勾选要分享的模型',
+        pairingShare: '确认分享',
+        pairingCancel: '取消',
+        pairingDone: '已批准，对方的设备会自动收到',
+        pairingNewKeyNote: '会为这次分享新建一把专用 key，撤销它不影响你自己的 key。',
+        pairingDiscovery: '发现端口',
+        pairingShareName: '本机名称',
+        pairingShareNameHint: '对方在列表里会看到这个名字，留空则只显示 IP。',
+        pairingSaveName: '保存名称',
+        /* 运行模式 */
+        mode: '运行模式',
+        modeHint: '两种角色做的事完全不同，配置项也不重叠。切换后插件会重启。',
+        modeUpstream: '从上游插件获取',
+        modeClient: '接入其他设备',
+        modeUpstreamDetail: '读本机的 dsh-connect-workbuddy，按 API key 对外提供 HTTP API。',
+        modeClientDetail: '连另一台电脑上本插件的网关，用它的模型；本机不对外分享任何东西。',
+        modeSwitch: '切换',
+        modeSwitching: '切换中…',
+        /* 接收方：接入其他设备 */
+        peers: '接入其他设备的网关',
+        peersHint: '在局域网里找到运行本插件、并已开启分享的电脑，申请一次即可接入它的模型。',
+        peersScan: '查找网关',
+        peersScanning: '查找中…',
+        peersFound: '找到的网关',
+        peersNone: '没找到。确认那台电脑开了「局域网访问」，且和本机在同一个网络。',
+        peersRequest: '申请接入',
+        peersWaiting: '已申请，等待那台电脑上的人批准',
+        peersWaitingHint: '让 ta 打开设置页，在「共享给其他设备」里点批准。批准后点下面的按钮。',
+        peersClaim: '我已获得批准',
+        peersClaiming: '领取中…',
+        peersConnected: '已接入',
+        peersRemove: '断开',
+        peersRefresh: '刷新模型',
+        peersEmpty: '还没有接入任何网关',
+        peersEmptyHint: '点「查找网关」开始。',
+        peersModels: '个模型',
+        peersLocalOnly: '接入后，这些模型会出现在本插件的模型来源里。',
         selected: '已选',
         noneSelected: '还没有勾选任何模型，这把 key 暂时不能用。',
         willExpose: '客户端会看到',
@@ -191,6 +247,62 @@ window.__ModuleLoader__.load({
         lanChanged: 'Saved; the plugin reloads to apply it',
         lanChoose: 'With several addresses, pick the one other devices can ping.',
         lanKeyHint: 'Handing over a key means handing over your quota - create a key that only ticks the models that person needs.',
+        /* Origin policy */
+        origin: 'Browser origin check',
+        originHint: 'The gateway checks only the API key, with no DSH same-origin gate. This decides which web pages may call it; command-line clients send no Origin header and are unaffected.',
+        originCurrent: 'Current policy',
+        originUnsafe: 'permissive',
+        originSave: 'Save policy',
+        originSaved: 'Saved; the plugin reloads to apply it',
+        originNoOrigin: 'curl, SDKs, Codex and Claude Code send no Origin header, so they work under any policy.',
+        /* LAN pairing */
+        pairing: 'Share with other devices',
+        pairingHint: 'Another device with this plugin installed discovers this machine automatically; approve once here.',
+        pairingOff: 'Turn on LAN access first',
+        pairingNone: 'No pending requests',
+        pairingNoneHint: 'Have that device press "Find gateways on this network".',
+        pairingFrom: 'from',
+        pairingExpires: 'expires',
+        pairingApprove: 'Approve and share',
+        pairingDeny: 'Deny',
+        pairingPickKey: 'Share models from which key',
+        pairingPickModels: 'Tick the models to share',
+        pairingShare: 'Confirm share',
+        pairingCancel: 'Cancel',
+        pairingDone: 'Approved; the other device receives it automatically',
+        pairingNewKeyNote: 'A dedicated key is created for this share; revoking it leaves your own key alone.',
+        pairingDiscovery: 'Discovery port',
+        pairingShareName: 'Machine name',
+        pairingShareNameHint: 'Other devices see this in their list; leave empty to show only the IP.',
+        pairingSaveName: 'Save name',
+        /* Run mode */
+        mode: 'Run mode',
+        modeHint: 'The two roles do different things, and their settings do not overlap. Switching reloads the plugin.',
+        modeUpstream: 'Serve from the upstream plugin',
+        modeClient: 'Connect to another device',
+        modeUpstreamDetail: 'Reads this machine\'s dsh-connect-workbuddy and serves an HTTP API per API key.',
+        modeClientDetail: 'Connects to another computer running this plugin; shares nothing from this machine.',
+        modeSwitch: 'Switch',
+        modeSwitching: 'Switching...',
+        /* Client side */
+        peers: 'Gateways to connect to',
+        peersHint: 'Find a computer on the LAN that runs this plugin with sharing on, then request access once.',
+        peersScan: 'Find gateways',
+        peersScanning: 'Searching...',
+        peersFound: 'Gateways found',
+        peersNone: 'Nothing found. Check that machine has LAN access on and is on the same network.',
+        peersRequest: 'Request access',
+        peersWaiting: 'Requested; waiting for approval on that machine',
+        peersWaitingHint: 'Ask them to open settings and approve under "Share with other devices", then press the button below.',
+        peersClaim: 'I have been approved',
+        peersClaiming: 'Claiming...',
+        peersConnected: 'Connected',
+        peersRemove: 'Disconnect',
+        peersRefresh: 'Refresh models',
+        peersEmpty: 'No gateways connected yet',
+        peersEmptyHint: 'Press "Find gateways" to start.',
+        peersModels: 'models',
+        peersLocalOnly: 'Once connected, those models become a model source for this plugin.',
         selected: 'selected',
         noneSelected: 'No models ticked yet, so this key cannot be used.',
         willExpose: 'The client will see',
@@ -322,6 +434,12 @@ window.__ModuleLoader__.load({
         body: JSON.stringify(payload ?? {}),
       })
       const body = await response.json().catch(() => ({}))
+      /*
+       * 202 不是失败：配对领取用它表示「那台机器上还没人批准」，是正常中间态。
+       * 当成错误抛出去，界面会显示一条红色报错 —— 而用户其实什么都没做错，
+       * 只需要等对方点一下。
+       */
+      if (response.status === 202) return body
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
       return body
     }
@@ -1000,6 +1118,485 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /* ── 网页来源校验 ───────────────────────────────────────────────── */
+
+    /**
+     * Origin 策略卡片。
+     *
+     * 为什么给三档而不是一个开关：「另一台设备上的网页算不算自己人」没有唯一答案。
+     * 只放行本机最安全但局域网网页用不了；全放行最方便但公共 WiFi 里别人的机器
+     * 也能调。让用户按自己的网络环境选，比替他决定更好。
+     */
+    function OriginCard({ state, t, onSave }) {
+      const origin = state?.origin ?? {}
+      const choices = Array.isArray(origin.choices) ? origin.choices : []
+      const [pick, setPick] = useState(origin.policy ?? 'loopback')
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [saved, setSaved] = useState(false)
+
+      useEffect(() => {
+        if (busy || saved) return
+        setPick(origin.policy ?? 'loopback')
+      }, [origin.policy])
+
+      const commit = async () => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onSave(pick)
+          setSaved(true)
+          setTimeout(() => setSaved(false), 4000)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'wbg-card wbg-card-soft' },
+        h('div', { className: 'wbg-row' },
+          h('strong', { className: 'wbg-sec-title' }, t.origin),
+          pick === 'lan' ? h('span', { className: 'wbg-badge wbg-badge-warn' }, t.originUnsafe) : null,
+          h('span', { className: 'wbg-spacer' }),
+        ),
+        h('p', { className: 'wbg-hint' }, t.originHint),
+
+        h('div', { className: 'wbg-picker', style: { marginTop: 8 } },
+          choices.map((choice) => h('label', {
+            key: choice.id,
+            className: 'wbg-opt',
+            style: { cursor: 'pointer' },
+          },
+            h('input', {
+              type: 'radio',
+              name: 'wbg-origin-policy',
+              checked: pick === choice.id,
+              onChange: () => setPick(choice.id),
+            }),
+            h('span', { className: 'wbg-opt-label' }, choice.label),
+            h('span', { className: 'wbg-opt-meta' }, choice.detail),
+          )),
+        ),
+
+        h('p', { className: 'wbg-caption' }, t.originNoOrigin),
+
+        error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+          h('span', { className: 'wbg-alert-body' }, error)),
+
+        h('div', { className: 'wbg-row' },
+          saved ? h('span', { className: 'wbg-caption' }, t.originSaved) : null,
+          h('span', { className: 'wbg-spacer' }),
+          h('button', {
+            type: 'button',
+            className: 'wbg-btn wbg-btn-primary',
+            onClick: commit,
+            disabled: busy,
+          }, t.originSave),
+        ),
+      )
+    }
+
+    /* ── 共享给其他设备 ─────────────────────────────────────────────── */
+
+    /**
+     * 配对批准卡片。
+     *
+     * 这一屏是「谁可以拿走我的模型额度」的唯一决策点，所以它把三件事摆明：
+     * 谁在申请、要分享哪些模型、会新建一把专用 key。
+     */
+    function PairingCard({ state, t, onApprove, onDeny, onSaveShareName }) {
+      const pairing = state?.pairing ?? {}
+      const pending = Array.isArray(pairing.pending) ? pairing.pending : []
+      const keys = Array.isArray(state?.keys) ? state.keys : []
+
+      /* 正在批准哪一个（展开模型勾选）。 */
+      const [openNonce, setOpenNonce] = useState(undefined)
+      const [keyId, setKeyId] = useState('')
+      const [picked, setPicked] = useState([])
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [done, setDone] = useState(undefined)
+      const [shareName, setShareName] = useState(pairing.shareName ?? '')
+
+      useEffect(() => {
+        if (busy) return
+        setShareName(pairing.shareName ?? '')
+      }, [pairing.shareName])
+
+      /* 打开批准面板时，默认选第一把有模型的 key。 */
+      const open = (nonce) => {
+        setOpenNonce(nonce)
+        setError(undefined)
+        setDone(undefined)
+        const first = keys.find((entry) => (entry.catalog ?? []).length > 0) ?? keys[0]
+        setKeyId(first?.id ?? '')
+        setPicked([])
+      }
+
+      const currentKey = keys.find((entry) => entry.id === keyId)
+      const available = Array.isArray(currentKey?.catalog) ? currentKey.catalog : []
+
+      const toggle = (name) => {
+        setPicked((prev) => prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name])
+      }
+
+      const approve = async () => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onApprove(openNonce, keyId, picked)
+          setDone(openNonce)
+          setOpenNonce(undefined)
+          setPicked([])
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'wbg-card wbg-card-soft' },
+        h('div', { className: 'wbg-row' },
+          h('strong', { className: 'wbg-sec-title' }, t.pairing),
+          pairing.available === true
+            ? h('span', { className: 'wbg-badge wbg-badge-ok' }, t.lanOn)
+            : h('span', { className: 'wbg-badge' }, t.pairingOff),
+          h('span', { className: 'wbg-spacer' }),
+          h('span', { className: 'wbg-caption' }, `${t.pairingDiscovery} udp:${pairing.discoveryPort ?? 8791}`),
+        ),
+        h('p', { className: 'wbg-hint' }, t.pairingHint),
+
+        /* 没开局域网：这个功能整体不可用，说明原因而不是让人干等。 */
+        pairing.available !== true
+          ? h('p', { className: 'wbg-warn' }, t.pairingOff)
+          : null,
+
+        pairing.available === true && pending.length === 0
+          ? h('p', { className: 'wbg-caption' }, `${t.pairingNone} —— ${t.pairingNoneHint}`)
+          : null,
+
+        /* 待批准列表。 */
+        pairing.available === true
+          ? pending.map((entry) => h('div', {
+            key: entry.nonce,
+            className: 'wbg-field',
+            style: { borderTop: '1px solid var(--dsw-alias-border-l1, #eee)', paddingTop: 10 },
+          },
+            h('div', { className: 'wbg-row' },
+              h('span', null, `${t.pairingFrom}「${entry.deviceName}」`),
+              h('span', { className: 'wbg-spacer' }),
+              h('span', { className: 'wbg-caption' },
+                `${t.pairingExpires} ${new Date(entry.expiresAt).toLocaleTimeString()}`),
+            ),
+
+            /* 已批准过的只显示状态。 */
+            entry.status === 'approved' || done === entry.nonce
+              ? h('p', { className: 'wbg-caption' }, t.pairingDone)
+              : openNonce === entry.nonce
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 } },
+                  h('label', { className: 'wbg-caption' }, t.pairingPickKey),
+                  h('select', {
+                    className: 'wbg-input',
+                    value: keyId,
+                    onChange: (event) => { setKeyId(event.target.value); setPicked([]) },
+                  }, keys.map((entry2) => h('option', { key: entry2.id, value: entry2.id },
+                    `${entry2.label || entry2.id} (${(entry2.catalog ?? []).length})`))),
+
+                  available.length === 0
+                    ? h('p', { className: 'wbg-warn' }, t.noneSelected)
+                    : h('div', { className: 'wbg-picker', style: { maxHeight: 200 } },
+                      available.map((model) => h('label', { key: model.name, className: 'wbg-opt' },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: picked.includes(model.name),
+                          onChange: () => toggle(model.name),
+                        }),
+                        h('span', { className: 'wbg-opt-label' }, model.name),
+                      ))),
+
+                  h('p', { className: 'wbg-caption' }, t.pairingNewKeyNote),
+                  h('p', { className: 'wbg-caption' }, picked.length === 0 ? t.clearAll : `${picked.length}`),
+
+                  h('div', { className: 'wbg-row' },
+                    h('button', {
+                      type: 'button',
+                      className: 'wbg-btn',
+                      onClick: () => { setOpenNonce(undefined); setPicked([]) },
+                      disabled: busy,
+                    }, t.pairingCancel),
+                    h('span', { className: 'wbg-spacer' }),
+                    h('button', {
+                      type: 'button',
+                      className: 'wbg-btn wbg-btn-primary',
+                      onClick: approve,
+                      /* 一个都不勾 = 分享这把 key 的全部模型，与后端一致。 */
+                      disabled: busy,
+                    }, t.pairingShare),
+                  ),
+                )
+                : h('div', { className: 'wbg-row' },
+                  h('button', {
+                    type: 'button',
+                    className: 'wbg-btn',
+                    onClick: () => onDeny(entry.nonce),
+                    disabled: busy,
+                  }, t.pairingDeny),
+                  h('span', { className: 'wbg-spacer' }),
+                  h('button', {
+                    type: 'button',
+                    className: 'wbg-btn wbg-btn-primary',
+                    onClick: () => open(entry.nonce),
+                    disabled: busy,
+                  }, t.pairingApprove),
+                ),
+          ))
+          : null,
+
+        error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+          h('span', { className: 'wbg-alert-body' }, error)),
+
+        /* 本机名称：对方在发现列表里靠它认出该连哪台。 */
+        pairing.available === true
+          ? h('div', { className: 'wbg-field', style: { marginTop: 10 } },
+            h('span', null, t.pairingShareName),
+            h('div', { className: 'wbg-row' },
+              h('input', {
+                className: 'wbg-input wbg-grow',
+                value: shareName,
+                placeholder: t.pairingShareNameHint,
+                onChange: (event) => setShareName(event.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'wbg-btn',
+                onClick: () => onSaveShareName(shareName),
+                disabled: busy,
+              }, t.pairingSaveName),
+            ),
+            h('p', { className: 'wbg-caption' }, t.pairingShareNameHint),
+          )
+          : null,
+      )
+    }
+
+    /* ── 运行模式 ───────────────────────────────────────────────────── */
+
+    /**
+     * 模式切换卡片。
+     *
+     * 放在最上面，因为选了它才知道下面该显示哪一套配置 —— 两种角色的配置项
+     * 完全不重叠，混在一起只会让人不知道该填哪个。
+     */
+    function ModeCard({ state, t, onSwitch }) {
+      const mode = state?.mode === 'client' ? 'client' : 'upstream'
+      const choices = Array.isArray(state?.modeChoices) ? state.modeChoices : []
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+
+      const pick = async (next) => {
+        if (next === mode) return
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onSwitch(next)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'wbg-card' },
+        h('div', { className: 'wbg-row' },
+          h('strong', { className: 'wbg-sec-title' }, t.mode),
+          h('span', { className: 'wbg-spacer' }),
+          busy ? h('span', { className: 'wbg-caption' }, t.modeSwitching) : null,
+        ),
+        h('p', { className: 'wbg-hint' }, t.modeHint),
+
+        h('div', { className: 'wbg-picker', style: { marginTop: 8 } },
+          choices.map((choice) => h('label', {
+            key: choice.id,
+            className: 'wbg-opt',
+            style: { cursor: busy ? 'default' : 'pointer' },
+          },
+            h('input', {
+              type: 'radio',
+              name: 'wbg-mode',
+              checked: mode === choice.id,
+              disabled: busy,
+              onChange: () => pick(choice.id),
+            }),
+            h('span', { className: 'wbg-opt-label' }, choice.label),
+            h('span', { className: 'wbg-opt-meta' }, choice.detail),
+          )),
+        ),
+
+        error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+          h('span', { className: 'wbg-alert-body' }, error)),
+      )
+    }
+
+    /* ── 接入其他设备（client 模式）──────────────────────────────────── */
+
+    /**
+     * 接收方界面：找网关 → 申请 → 领取 → 管理。
+     *
+     * 这里**没有**任何对外分享的控件 —— client 模式下本机不监听、不发现、不接受
+     * 配对请求，那些配置项连同界面一起消失（见 src/routes.js 的 upstreamMode）。
+     */
+    function PeersCard({ state, t, onScan, onRequest, onClaim, onRemove, onRefresh }) {
+      const peers = Array.isArray(state?.peers) ? state.peers : []
+      const pending = state?.pendingPairing
+
+      const [found, setFound] = useState([])
+      const [scanning, setScanning] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(undefined)
+      const [note, setNote] = useState(undefined)
+      const [scanned, setScanned] = useState(false)
+
+      const scan = async () => {
+        setScanning(true)
+        setError(undefined)
+        setNote(undefined)
+        try {
+          const result = await onScan()
+          setFound(Array.isArray(result) ? result : [])
+          setScanned(true)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setScanning(false)
+        }
+      }
+
+      const request = async (baseUrl, name) => {
+        setBusy(true)
+        setError(undefined)
+        setNote(undefined)
+        try {
+          await onRequest(baseUrl, name)
+          setFound([])
+          setNote(`${t.peersWaitingHint}`)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const claim = async () => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onClaim()
+          setNote(undefined)
+        } catch (caught) {
+          /* 202 是「还没批」，onClaim 会把它当成正常中间态，不会到这里。 */
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', { className: 'wbg-card wbg-card-soft' },
+        h('div', { className: 'wbg-row' },
+          h('strong', { className: 'wbg-sec-title' }, t.peers),
+          h('span', { className: 'wbg-spacer' }),
+          h('button', {
+            type: 'button',
+            className: 'wbg-btn wbg-btn-primary',
+            onClick: scan,
+            disabled: scanning || busy,
+          }, scanning ? t.peersScanning : t.peersScan),
+        ),
+        h('p', { className: 'wbg-hint' }, t.peersHint),
+
+        /* 等待批准中：这是最容易卡住的一步，单独给一条提示。 */
+        pending === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-warn' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '…'),
+          h('div', { className: 'wbg-alert-body' },
+            h('div', null, `${t.peersWaiting}（${pending.baseUrl}）`),
+            h('p', { className: 'wbg-caption', style: { margin: '2px 0 6px' } }, t.peersWaitingHint),
+            h('button', {
+              type: 'button',
+              className: 'wbg-btn wbg-btn-primary wbg-btn-sm',
+              onClick: claim,
+              disabled: busy,
+            }, busy ? t.peersClaiming : t.peersClaim),
+          ),
+        ),
+
+        /* 扫描结果。 */
+        found.length === 0 ? null : h('div', { className: 'wbg-field' },
+          h('span', null, t.peersFound),
+          found.map((entry) => h('div', { key: entry.baseUrl, className: 'wbg-row', style: { padding: '6px 0' } },
+            h('span', { className: 'wbg-mono' }, entry.name === '' ? entry.baseUrl : `${entry.name} (${entry.baseUrl})`),
+            h('span', { className: 'wbg-spacer' }),
+            h('button', {
+              type: 'button',
+              className: 'wbg-btn wbg-btn-sm',
+              onClick: () => request(entry.baseUrl, entry.name),
+              disabled: busy,
+            }, t.peersRequest),
+          )),
+        ),
+
+        scanned && found.length === 0 && pending === undefined
+          ? h('p', { className: 'wbg-warn' }, t.peersNone)
+          : null,
+
+        /* 已接入的网关。 */
+        peers.length === 0
+          ? h('div', { style: { marginTop: 10 } },
+            h('p', { className: 'wbg-caption' }, `${t.peersEmpty} —— ${t.peersEmptyHint}`))
+          : h('div', { className: 'wbg-field', style: { marginTop: 10 } },
+            peers.map((peer) => h('div', {
+              key: peer.id,
+              style: { borderTop: '1px solid var(--dsw-alias-border-l1, #eee)', paddingTop: 8, marginTop: 8 },
+            },
+              h('div', { className: 'wbg-row' },
+                h('span', null, peer.label === '' ? peer.baseUrl : peer.label),
+                h('span', { className: 'wbg-badge wbg-badge-ok' }, t.peersConnected),
+                h('span', { className: 'wbg-spacer' }),
+                h('span', { className: 'wbg-caption' }, `${(peer.models ?? []).length} ${t.peersModels}`),
+              ),
+              h('div', { className: 'wbg-caption', style: { wordBreak: 'break-all' } }, peer.baseUrl),
+              h('div', { className: 'wbg-chips', style: { marginTop: 4 } },
+                (peer.models ?? []).map((model) => h('span', { key: model.id, className: 'wbg-chip wbg-mono' }, model.id)),
+              ),
+              h('div', { className: 'wbg-row', style: { marginTop: 6 } },
+                h('button', {
+                  type: 'button',
+                  className: 'wbg-btn wbg-btn-sm',
+                  onClick: () => onRefresh(peer.id),
+                  disabled: busy,
+                }, t.peersRefresh),
+                h('span', { className: 'wbg-spacer' }),
+                h('button', {
+                  type: 'button',
+                  className: 'wbg-btn wbg-btn-sm',
+                  onClick: () => onRemove(peer.id),
+                  disabled: busy,
+                }, t.peersRemove),
+              ),
+            )),
+            h('p', { className: 'wbg-caption', style: { marginTop: 8 } }, t.peersLocalOnly),
+          ),
+
+        note === undefined ? null : h('p', { className: 'wbg-caption' }, note),
+
+        error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
+          h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+          h('span', { className: 'wbg-alert-body' }, error)),
+      )
+    }
+
     /* ── 页面 ───────────────────────────────────────────────────────── */
 
     function GatewaySection() {
@@ -1103,6 +1700,76 @@ window.__ModuleLoader__.load({
         await reload()
       }, [reload])
 
+      /* 保存浏览器来源校验策略（loopback / self / lan）。 */
+      const saveOriginPolicy = useCallback(async (policy) => {
+        await adminPost('/config/origin-policy', { policy })
+        await reload()
+      }, [reload])
+
+      /* 批准配对：会新建一把专用 key 并把地址+模型交给对方。 */
+      const approvePairing = useCallback(async (nonce, keyId, models) => {
+        await adminPost('/pair/approve', { nonce, keyId, models })
+        await reload()
+      }, [reload])
+
+      const denyPairing = useCallback(async (nonce) => {
+        await adminPost('/pair/deny', { nonce })
+        await reload()
+      }, [reload])
+
+      const saveShareName = useCallback(async (shareName) => {
+        await adminPost('/config/share-name', { shareName })
+        await reload()
+      }, [reload])
+
+      /* ── 模式切换与接收方动作 ─────────────────────────────────────── */
+
+      const switchMode = useCallback(async (mode) => {
+        await adminPost('/config/mode', { mode })
+        await reload()
+      }, [reload])
+
+      const scanPeers = useCallback(async () => {
+        const body = await adminPost('/peers/scan', {})
+        return body?.peers ?? []
+      }, [])
+
+      const requestPeer = useCallback(async (baseUrl, deviceName) => {
+        await adminPost('/peers/request', { baseUrl, deviceName })
+        await reload()
+      }, [reload])
+
+      const claimPeer = useCallback(async () => {
+        const body = await adminPost('/peers/claim', {})
+        /*
+         * 202 = 那台机器上还没人批准。这不是错误，刷新一下就还在等待态；
+         * 抛出去会让界面显示一条红色错误，反而误导。
+         */
+        if (body?.pending === true) {
+          await reload()
+          return
+        }
+        await reload()
+      }, [reload])
+
+      const removePeer = useCallback(async (id) => {
+        await adminPost('/peers/remove', { id })
+        await reload()
+      }, [reload])
+
+      const refreshPeer = useCallback(async (id) => {
+        await adminPost('/peers/refresh', { id })
+        await reload()
+      }, [reload])
+
+      /*
+       * 当前是哪种角色。整套配置项按它切换（见下面的渲染）。
+       *
+       * 用 `=== 'client'` 而不是 `!== 'upstream'`：将来若加了第三种模式，未知值
+       * 会落到「上游」这一侧 —— 那是功能更全的一侧，多显示比少显示安全。
+       */
+      const isClient = state?.mode === 'client'
+
       if (state === undefined) {
         return h('div', { className: 'wbg' },
           h('style', null, CSS),
@@ -1197,8 +1864,43 @@ window.__ModuleLoader__.load({
           h('pre', { className: 'wbg-code wbg-mono' }, curlExample),
         ),
 
-        h(PortCard, { state, t, onSave: savePort }),
-        h(LanCard, { state, t, onToggle: saveAllowLan }),
+        /*
+         * 模式选择始终在最上面：不知道自己是哪种角色，下面的配置项就无从填起。
+         */
+        h(ModeCard, { state, t, onSwitch: switchMode }),
+
+        /*
+         * **两套配置按模式整块切换，不混排。**
+         *
+         * upstream（发送方）：端口、局域网、配对批准、来源校验、存储位置。
+         * client（接收方）  ：只有「接入其他设备的网关」和存储位置 —— 它不监听、
+         *                     不发现、不接受配对请求，那些配置项对它没有意义，
+         *                     显示出来只会让人以为要填。
+         */
+        isClient
+          ? h(PeersCard, {
+            state,
+            t,
+            onScan: scanPeers,
+            onRequest: requestPeer,
+            onClaim: claimPeer,
+            onRemove: removePeer,
+            onRefresh: refreshPeer,
+          })
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+            h(PortCard, { state, t, onSave: savePort }),
+            h(LanCard, { state, t, onToggle: saveAllowLan }),
+            h(PairingCard, {
+              state,
+              t,
+              onApprove: approvePairing,
+              onDeny: denyPairing,
+              onSaveShareName: saveShareName,
+            }),
+            h(OriginCard, { state, t, onSave: saveOriginPolicy }),
+          ),
+
+        /* 存储位置两种模式都需要：它就是「配置写在哪」。 */
         h(StorageCard, { state, t, onSave: saveDataDir }),
 
         created === undefined ? null : h(SecretDialog, {

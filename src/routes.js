@@ -14,6 +14,9 @@
  * `x-goog-api-key`、`?key=`。比对的是设置页里那些 key 的 secret。
  */
 
+import { networkInterfaces, hostname } from 'node:os'
+import { startResponder, discoverPeers, DEFAULT_DISCOVERY_PORT } from './discovery.js'
+import { createPairingRegistry, PAIR_TTL_MS } from './pairing.js'
 import { sendJson, failureOf } from './util.js'
 import { handleChat } from './openai-chat.js'
 import { handleResponses } from './openai-responses.js'
@@ -38,7 +41,15 @@ import { allAccounts } from './accounts.js'
 import { regionOfProvider, providerOfRegion } from './resolve.js'
 import { describeEndpoints, stripApiPrefix } from './endpoints.js'
 import { allPoolHealth, poolStateMtime } from './health.js'
-import { startListener, describeListenError, isValidPort, hostFor, HOST_ALL } from './listener.js'
+import { startListener, describeListenError, isValidPort, hostFor, HOST_ALL, HOST_LOOPBACK } from './listener.js'
+import {
+  readPeers,
+  writePeers,
+  normalizePeers,
+  fetchPeerModels,
+  requestPairing,
+  claimPairing,
+} from './peers.js'
 import { lanAddresses } from './network.js'
 
 const PREFIX = '/workbuddy-gateway'
@@ -83,6 +94,25 @@ export function registerRoutes(ctx, env) {
   }))
 
   /*
+   * **client 模式不监听、不对外提供 API。**
+   *
+   * 接收方只是「接入别人的网关」，它自己再开一个端口既没人用，还会让同一台机器上
+   * 出现两个网关。所以这一整块（监听、配对登记簿、发现应答器）只在上游模式下
+   * 存在，client 模式下连状态都填成「未启用」，界面据此整块隐藏。
+   */
+  const upstreamMode = env.config.mode !== 'client'
+
+  if (!upstreamMode) {
+    env.listener = { port: env.config.port, host: HOST_LOOPBACK, listening: false, error: undefined, disabled: true }
+    env.listenerReady = Promise.resolve(env.listener)
+    env.pairing = undefined
+    env.discovery = { port: env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT, listening: false, error: undefined, disabled: true }
+    return () => {
+      for (const dispose of disposers) dispose()
+    }
+  }
+
+  /*
    * **对外 API 走自己的监听端口**（见 src/listener.js），所以这里不再向宿主
    * 注册 `/v1/...`。
    *
@@ -101,6 +131,37 @@ export function registerRoutes(ctx, env) {
   env.listener = listener.state
   env.listenerReady = listener.ready
 
+  /*
+   * 配对登记簿。
+   *
+   * 一直在，但接口本身只在 allowLan 时可达（见 handlePairing）。建在这里而不是
+   * 按需创建，是因为设置页无论开关状态都要能显示「有哪些待批准请求」。
+   */
+  env.pairing = createPairingRegistry({ logger: ctx.logger })
+
+  /*
+   * **局域网发现只在「允许局域网访问」时开。**
+   *
+   * 没开这个开关意味着用户不想让别人知道这台机器上有网关，那么在局域网里应答
+   * 广播就是自相矛盾的。开不开由 `allowLan` 决定，与 HTTP 监听同一个开关。
+   */
+  if (env.config.allowLan === true) {
+    const responder = startResponder({
+      port: env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT,
+      announce: () => ({
+        httpPort: env.config.port,
+        name: env.config.shareName ?? '',
+        lan: true,
+      }),
+      logger: ctx.logger,
+    })
+    env.discovery = responder.state
+    env.discoveryReady = responder.ready
+    disposers.push(() => { void responder.close() })
+  } else {
+    env.discovery = { port: env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT, listening: false, error: undefined }
+  }
+
   return () => {
     for (const dispose of disposers) dispose()
     void listener.close()
@@ -113,6 +174,43 @@ async function dispatchApi(req, res, ctx, env) {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const path = normalizeApiPath(url.pathname)
   const method = req.method ?? 'GET'
+
+  /*
+   * **跨站来源先拦掉，再谈鉴权。**
+   *
+   * 网关只认 API key，没有 DSH 那套「会话 + 同源」的访问检查。少了 Origin 检查
+   * 时，任何一个网页只要拿到 key（从剪贴板、从泄露的配置、从用户手滑粘贴到
+   * 网页里）就能直接调用 —— 浏览器会带上 Origin 头，而这里原本没人看它。
+   *
+   * 顺序放在鉴权之前：被挡的请求不该耗尽一次 key 比对，也不该因为 key 的
+   * 对错而给出不同的回应（那本身就是个探测信道）。
+   */
+  if (!originAllowed(req, env) ) {
+    sendJson(res, 403, {
+      error: {
+        message: 'this gateway is called from a non-browser client; requests carrying an Origin header must come from a loopback page',
+        type: 'invalid_request_error',
+        code: 'origin_not_allowed',
+      },
+    })
+    return
+  }
+
+  /*
+   * 配对接口在**鉴权之前**处理：接收方此时还没有 key，那是它要来的东西。
+   *
+   * 这条路径的安全性不靠 key，靠三件事（见 src/pairing.js）：
+   *   1. 请求只是「登记」，不返回任何凭据
+   *   2. 凭据只在用户在**本机设置页**批准后才挂上
+   *   3. 同一 nonce 只能领一次，且 5 分钟过期
+   *
+   * 也正因为如此，它必须**只在允许局域网访问时**才存在 —— 没开这个开关时，
+   * 这台机器上不该有任何人能来申请配对。
+   */
+  if (path === '/pair/request' || path === '/pair/claim') {
+    await handlePairing(req, res, url, path, env)
+    return
+  }
 
   const keyEntry = authenticate(req.headers, url)
   if (keyEntry === undefined) {
@@ -359,6 +457,321 @@ async function dispatchAdmin(req, res, ctx, env) {
       })
       return
     }
+    if (method === 'POST' && path === '/pair/approve') {
+      /*
+       * 本机批准一个配对请求。
+       *
+       * 这是整个流程里**唯一**会把凭据交出去的一步，所以它做三件事而不是一件：
+       *
+       *   1. 为这次配对**新建一把 key**（不复用现有 key）—— 对方拿到的是一把
+       *      独立、可单独撤销的凭据，撤销它不影响用户自己的 key。
+       *   2. 把这把 key 的勾选限定在用户选的模型上 —— 分享的是「这几个模型」，
+       *      不是「整把 key 的全部权限」。
+       *   3. 把 base URL（局域网地址）一起交给对方。
+       *
+       * 只在 loopback 可达（本函数入口有闸门），所以局域网设备改不了这个决定。
+       */
+      const body = await readJsonBody(req)
+      const nonce = typeof body?.nonce === 'string' ? body.nonce.trim() : ''
+      const sourceKeyId = typeof body?.keyId === 'string' ? body.keyId.trim() : ''
+      if (nonce === '') {
+        sendJson(res, 400, { error: 'nonce is required' })
+        return
+      }
+
+      /* 找到用户选的那把 key，用它的勾选作为「能分享什么」的上限。 */
+      const config = readConfig()
+      const source = config.keys.find((entry) => entry.id === sourceKeyId)
+      if (source === undefined) {
+        sendJson(res, 404, { error: `no such key: ${sourceKeyId}` })
+        return
+      }
+
+      /*
+       * 分享哪些模型：用户显式勾的（modelList），且必须落在源 key 的勾选之内。
+       * 这样即使界面被绕过，也无法分享出源 key 本身没有的模型。
+       */
+      const allowed = new Map()
+      for (const selection of source.selections ?? []) {
+        const live = env.liveModels
+        if (live !== undefined && !live.has(`${selection.region ?? ''}\u0000${selection.modelId}`)) continue
+        const name = buildCatalog([selection], publicAccounts(env))[0]
+        if (name !== undefined) allowed.set(name.name, selection)
+      }
+
+      const requested = Array.isArray(body?.models) ? body.models.filter((m) => typeof m === 'string') : []
+      const picked = requested.length === 0
+        ? [...allowed.values()]
+        : requested.map((name) => allowed.get(name)).filter((entry) => entry !== undefined)
+      if (picked.length === 0) {
+        sendJson(res, 400, { error: 'none of the requested models are served by that key' })
+        return
+      }
+
+      /* 新 key：独立凭据，撤销它不影响源 key。 */
+      const created = makeKey({ label: typeof body?.label === 'string' && body.label.trim() !== '' ? body.label.trim() : 'LAN share' })
+      created.selections = normalizeSelections(picked)
+      created.seeded = true
+      config.keys.push(created)
+      writeConfig(config)
+
+      /* 交给对方的地址：优先用探测到的局域网地址，那是对方真能连上的那个。 */
+      const addresses = await lanAddresses()
+      const baseUrl = addresses.length === 0
+        ? `http://127.0.0.1:${env.config.port}`
+        : `http://${addresses[0]}:${env.config.port}`
+
+      const grant = {
+        baseUrl,
+        secret: created.secret,
+        keyLabel: created.label,
+        keyId: created.id,
+        endpoints: describeEndpoints(baseUrl).endpoints.map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          baseUrl: entry.baseUrl,
+        })),
+        models: buildCatalog(created.selections, publicAccounts(env)).map((entry) => ({
+          id: entry.name,
+          displayName: entry.displayName,
+          contextWindow: entry.contextWindow,
+          maxTokens: entry.maxTokens,
+          reasoningEfforts: entry.reasoningEfforts,
+        })),
+      }
+
+      const approved = env.pairing?.approve(nonce, grant)
+      if (approved?.error !== undefined) {
+        /*
+         * 批准失败时把刚建的 key 撤掉 —— 否则配置里会留下一把没人知道的
+         * key，而它是有权限的。
+         */
+        const rollback = readConfig()
+        rollback.keys = rollback.keys.filter((entry) => entry.id !== created.id)
+        writeConfig(rollback)
+        sendJson(res, 400, { error: approved.error })
+        return
+      }
+
+      sendJson(res, 200, { ok: true, keyId: created.id, models: grant.models.length, baseUrl })
+      return
+    }
+    if (method === 'POST' && path === '/pair/deny') {
+      const body = await readJsonBody(req)
+      const nonce = typeof body?.nonce === 'string' ? body.nonce.trim() : ''
+      const denied = env.pairing?.deny(nonce)
+      if (denied?.error !== undefined) {
+        sendJson(res, 404, { error: denied.error })
+        return
+      }
+      sendJson(res, 200, { ok: true })
+      return
+    }
+    if (method === 'POST' && path === '/config/share-name') {
+      /* 本机在局域网发现应答里的显示名。纯展示信息，但仍限长限字符。 */
+      const body = await readJsonBody(req)
+      const raw = typeof body?.shareName === 'string' ? body.shareName.trim() : ''
+      if (raw.length > 64) {
+        sendJson(res, 400, { error: 'shareName must be 64 characters or fewer' })
+        return
+      }
+      const saved = await savePluginConfig(ctx, env, { shareName: raw }, 'shareName')
+      if (saved.ok !== true) {
+        sendJson(res, saved.status, saved.error)
+        return
+      }
+      sendJson(res, 200, { ok: true, shareName: raw, via: saved.via })
+      return
+    }
+    /* ── client 模式：接入其他设备 ─────────────────────────────────── */
+
+    if (method === 'GET' && path === '/peers') {
+      const peers = readPeers()
+      sendJson(res, 200, { peers: peers.map(publicPeer) })
+      return
+    }
+    if (method === 'POST' && path === '/peers/scan') {
+      /*
+       * 扫描局域网里的网关。
+       *
+       * 走 UDP 广播（见 src/discovery.js）。**只在 client 模式可用** —— 上游
+       * 模式下用户要找的是「谁来接入我」，那是配对批准，不是扫描。
+       */
+      if (env.config.mode !== 'client') {
+        sendJson(res, 400, { error: 'scanning is only available in client mode' })
+        return
+      }
+      const found = await discoverPeers({
+        port: env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT,
+        timeoutMs: 1500,
+        logger: ctx.logger,
+      })
+      sendJson(res, 200, {
+        peers: found.map((entry) => ({
+          host: entry.host,
+          httpPort: entry.httpPort,
+          baseUrl: `http://${entry.host}:${entry.httpPort}`,
+          name: entry.name,
+        })),
+      })
+      return
+    }
+    if (method === 'POST' && path === '/peers/request') {
+      /* 向选中的网关申请配对。只拿 nonce，不拿凭据。 */
+      if (env.config.mode !== 'client') {
+        sendJson(res, 400, { error: 'pairing requests are only available in client mode' })
+        return
+      }
+      const body = await readJsonBody(req)
+      const result = await requestPairing(body?.baseUrl, body?.deviceName ?? defaultDeviceName())
+      if (result.error !== undefined) {
+        sendJson(res, 400, { error: result.error })
+        return
+      }
+      /* 记下「正在等哪一个」，领取时不用让用户再输一遍地址。 */
+      env.pendingPairing = { baseUrl: String(body?.baseUrl ?? '').replace(/\/+$/u, ''), nonce: result.nonce, expiresAt: result.expiresAt }
+      sendJson(res, 200, {
+        nonce: result.nonce,
+        expiresAt: result.expiresAt,
+        note: 'approve this on the gateway machine, then press "I have approved it"',
+      })
+      return
+    }
+    if (method === 'POST' && path === '/peers/claim') {
+      /*
+       * 领取被批准的结果并保存成一个 peer。
+       *
+       * `pending` 是正常中间态：那台机器上还没人去点批准。返回 202 让界面继续等，
+       * 而不是显示一个错误。
+       */
+      if (env.config.mode !== 'client') {
+        sendJson(res, 400, { error: 'claiming is only available in client mode' })
+        return
+      }
+      const body = await readJsonBody(req)
+      const baseUrl = typeof body?.baseUrl === 'string' && body.baseUrl !== ''
+        ? body.baseUrl
+        : env.pendingPairing?.baseUrl
+      const nonce = typeof body?.nonce === 'string' && body.nonce !== ''
+        ? body.nonce
+        : env.pendingPairing?.nonce
+      if (baseUrl === undefined || nonce === undefined) {
+        sendJson(res, 400, { error: 'no pairing request in progress; start one first' })
+        return
+      }
+      const result = await claimPairing(baseUrl, nonce)
+      if (result.pending === true) {
+        sendJson(res, 202, { pending: true, note: result.note ?? 'waiting for approval on the gateway machine' })
+        return
+      }
+      if (result.error !== undefined) {
+        sendJson(res, 400, { error: result.error })
+        return
+      }
+
+      /* 存下来。同一台网关重复接入就覆盖，避免 peers 里堆一串重复项。 */
+      const grant = result.grant
+      const peers = readPeers().filter((entry) => entry.baseUrl !== grant.baseUrl)
+      peers.push({
+        baseUrl: grant.baseUrl,
+        secret: grant.secret,
+        label: grant.label,
+        addedAt: Date.now(),
+        models: grant.models.map((model) => ({
+          id: model.id,
+          ...(typeof model.displayName === 'string' ? { displayName: model.displayName } : {}),
+          ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
+          ...(typeof model.maxTokens === 'number' ? { maxTokens: model.maxTokens } : {}),
+          ...(Array.isArray(model.reasoningEfforts) ? { reasoningEfforts: model.reasoningEfforts } : {}),
+        })),
+      })
+      writePeers(peers)
+      env.pendingPairing = undefined
+      sendJson(res, 200, { ok: true, peer: publicPeer(peers.find((entry) => entry.baseUrl === grant.baseUrl)), peers: readPeers().map(publicPeer) })
+      return
+    }
+    if (method === 'POST' && path === '/peers/remove') {
+      const body = await readJsonBody(req)
+      const id = typeof body?.id === 'string' ? body.id : ''
+      const before = readPeers()
+      const after = before.filter((entry) => entry.id !== id)
+      if (after.length === before.length) {
+        sendJson(res, 404, { error: `no such peer: ${id}` })
+        return
+      }
+      writePeers(after)
+      sendJson(res, 200, { ok: true, peers: after.map(publicPeer) })
+      return
+    }
+    if (method === 'POST' && path === '/peers/refresh') {
+      /* 拉一次某台网关的实时模型清单，顺便把它缓存回 peers。 */
+      const body = await readJsonBody(req)
+      const id = typeof body?.id === 'string' ? body.id : ''
+      const peers = readPeers()
+      const target = peers.find((entry) => entry.id === id)
+      if (target === undefined) {
+        sendJson(res, 404, { error: `no such peer: ${id}` })
+        return
+      }
+      const result = await fetchPeerModels(target)
+      if (result.error !== undefined) {
+        sendJson(res, 502, { error: result.error })
+        return
+      }
+      target.models = result.models
+      writePeers(peers)
+      sendJson(res, 200, { ok: true, peer: publicPeer(target) })
+      return
+    }
+
+    if (method === 'POST' && path === '/config/mode') {
+      /*
+       * 切换运行模式。
+       *
+       * 这是一次**整体角色切换**，两套配置项互不相干，所以切换后插件要重启，
+       * 界面也会整块换成另一套。
+       */
+      const body = await readJsonBody(req)
+      const mode = typeof body?.mode === 'string' ? body.mode.trim() : ''
+      if (mode !== 'upstream' && mode !== 'client') {
+        sendJson(res, 400, { error: 'mode must be "upstream" or "client"' })
+        return
+      }
+      const saved = await savePluginConfig(ctx, env, { mode }, 'mode')
+      if (saved.ok !== true) {
+        sendJson(res, saved.status, saved.error)
+        return
+      }
+      sendJson(res, 200, { ok: true, mode, via: saved.via, note: 'the plugin reloads with the other role' })
+      return
+    }
+
+    if (method === 'POST' && path === '/config/origin-policy') {
+      /*
+       * 改浏览器来源策略。
+       *
+       * 只接受三个已知值：这是个安全检查，模糊取值（拼错、大小写不对）应当被拒，
+       * 而不是「不认识的就当最宽松」。
+       */
+      const body = await readJsonBody(req)
+      const policy = typeof body?.policy === 'string' ? body.policy.trim() : ''
+      if (!['loopback', 'self', 'lan'].includes(policy)) {
+        sendJson(res, 400, { error: 'originPolicy must be one of: loopback, self, lan' })
+        return
+      }
+      const saved = await savePluginConfig(ctx, env, { originPolicy: policy }, 'originPolicy')
+      if (saved.ok !== true) {
+        sendJson(res, saved.status, saved.error)
+        return
+      }
+      sendJson(res, 200, {
+        ok: true,
+        policy,
+        via: saved.via,
+        note: 'the plugin reloads to apply this; requests without an Origin header are unaffected',
+      })
+      return
+    }
     if (method === 'POST' && path === '/config/allow-lan') {
       /*
        * 开关局域网访问。
@@ -487,6 +900,28 @@ async function adminState(ctx, env) {
   return {
     origin,
     /*
+     * 运行模式。界面按它整块切换：两种角色的配置项完全不重叠。
+     */
+    mode: env.config.mode === 'client' ? 'client' : 'upstream',
+    modeChoices: [
+      {
+        id: 'upstream',
+        label: '从上游插件获取（本机分享出去）',
+        detail: '读本机的 dsh-connect-workbuddy，按 API key 对外提供 HTTP API。',
+      },
+      {
+        id: 'client',
+        label: '接入其他设备分享的模型',
+        detail: '连另一台电脑上的本插件，用它的模型；不对外分享任何东西。',
+      },
+    ],
+    /* client 模式：已接入的网关。上游模式下为空数组。 */
+    peers: env.config.mode === 'client' ? readPeers().map(publicPeer) : [],
+    /* 正在等待批准的那一次配对（client 模式）。 */
+    pendingPairing: env.pendingPairing === undefined
+      ? undefined
+      : { baseUrl: env.pendingPairing.baseUrl, expiresAt: env.pendingPairing.expiresAt },
+    /*
      * 根地址是**网关自己的监听端口**，不是宿主的。端口固定，下游应用配置一次
      * 就不用再改。
      */
@@ -503,6 +938,48 @@ async function adminState(ctx, env) {
       host: env.listener?.host ?? hostFor(allowLan),
       listening: env.listener?.listening === true,
       ...(env.listener?.error === undefined ? {} : { error: env.listener.error }),
+    },
+    /*
+     * 局域网发现与配对。
+     *
+     * **只在 upstream 模式下有意义** —— client 模式不对外分享，也就不接受任何
+     * 配对请求，`available` 直接为 false，界面据此整块隐藏。
+     */
+    pairing: {
+      available: env.config.mode !== 'client' && env.config.allowLan === true,
+      upstreamMode: env.config.mode !== 'client',
+      discoveryListening: env.discovery?.listening === true,
+      discoveryPort: env.config.discoveryPort ?? 8791,
+      ...(env.discovery?.error === undefined ? {} : { discoveryError: env.discovery.error }),
+      shareName: env.config.shareName ?? '',
+      pending: env.pairing?.list() ?? [],
+    },
+    /*
+     * 浏览器来源校验策略。
+     *
+     * 网关只认 API key，没有 DSH 的「会话 + 同源」检查，所以对带 Origin 头的请求
+     * 额外判来源。三档由用户选：不同人对「另一台设备上的网页算不算自己人」的答案
+     * 不一样。
+     */
+    origin: {
+      policy: env.config.originPolicy ?? 'loopback',
+      choices: [
+        {
+          id: 'loopback',
+          label: '只放行本机页面',
+          detail: '其他设备即使拿到 key，网页也调不了，只能用 curl / SDK。',
+        },
+        {
+          id: 'self',
+          label: '本机 + 指向本机地址的页面',
+          detail: '这台机器上任意端口的网页都能用，其他设备仍被拦。',
+        },
+        {
+          id: 'lan',
+          label: '本机 + 任意局域网页面',
+          detail: '同网段页面都放行，最方便也最宽松：公共 WiFi 里别人的机器也能调。',
+        },
+      ],
     },
     /*
      * 局域网分享信息。
@@ -710,6 +1187,130 @@ function pruneStoredSelections(env) {
 }
 
 /**
+ * 是否允许这个来源调用对外 API。
+ *
+ * ## 规则
+ *
+ * | 请求里的 Origin | 判定 |
+ * |---|---|
+ * | 没有这个头 | **放行** —— curl、SDK、CLI 客户端都不发它 |
+ * | `null` | 放行（sandboxed iframe / file:// 会发 `null`，无从判断来源） |
+ * | 本机回环页面 | 放行 |
+ * | 其他 | 取决于 `originPolicy` 设置，见 {@link matchesOriginPolicy} |
+ *
+ * ## 为什么「没有 Origin 就放行」
+ *
+ * 这个检查只管得住浏览器。浏览器发跨站请求**必定**带 Origin，所以能拦下恶意
+ * 网页；而命令行客户端从来不带这个头，拦它只会把正常用法挡在门外，还完全挡不住
+ * 真正的攻击者（他也可以干脆不发）。
+ *
+ * 所以它是一个**纯粹的净收益**：不为难任何正常客户端，只封掉网页这一条路。
+ *
+ * ## 为什么允许 `null`
+ *
+ * `Origin: null` 出现在 sandboxed iframe、`file://` 页面和某些重定向之后。它
+ * 不能告诉我们是哪个站点，但同样的理由反过来也成立：真正的跨站攻击者**不需要**
+ * 用 `null`，他可以伪造一个正常来源。把 `null` 一并拒掉只会伤到本地工具页面，
+ * 不增加任何防护。
+ *
+ * @param req Node 请求
+ * @param env 插件环境
+ */
+function originAllowed(req, env) {
+  const raw = headerValue(req.headers.origin)
+  if (raw === undefined) return true
+  const origin = raw.trim()
+  if (origin === '') return true
+  if (origin === 'null') return true
+
+  /* 本机回环页面对任何策略都放行 —— 它就是这道检查原本要保护的那一侧。 */
+  if (loopbackOriginHost(origin)) return true
+  return matchesOriginPolicy(origin, env)
+}
+
+/** `http://127.0.0.1:1234` / `http://localhost:5233` / `https://[::1]:1` 这类来源。 */
+function loopbackOriginHost(origin) {
+  let parsed
+  try {
+    parsed = new URL(origin)
+  } catch {
+    return false
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/gu, '')
+  if (host === 'localhost') return true
+  return isLoopbackAddress(host)
+}
+
+/**
+ * 非回环来源 -> 按用户的 `originPolicy` 判定。
+ *
+ * 三种策略，因为「另一台设备上的网页算不算自己人」没有唯一正确答案：
+ *
+ *   - `loopback`（默认，最严）  只放行本机页面。另一台设备即使拿到 key，网页也调
+ *                              不了，只能用 curl / SDK。
+ *   - `self`                    本机 + **指向本机地址**的页面（任意端口）。同一台
+ *                              机器上的网页都能用，其他设备仍被拦。
+ *   - `lan`                     本机 + 任意私有网段页面。同网段页面都放行，最方便
+ *                              也最宽松：公共 WiFi 里别人的机器也能调。
+ *
+ * @param origin 请求的 Origin
+ * @param env 插件环境
+ */
+function matchesOriginPolicy(origin, env) {
+  const policy = env?.config?.originPolicy ?? 'loopback'
+  if (policy === 'loopback') return false
+
+  let host
+  try {
+    host = new URL(origin).hostname.replace(/^\[|\]$/gu, '')
+  } catch {
+    return false
+  }
+
+  if (policy === 'lan') {
+    /* 只认私有网段：公网来源在任何策略下都不放行。 */
+    return isPrivateHost(host)
+  }
+
+  /* `self`：必须指向**本机自己的某个地址**。 */
+  return ownHosts(env).has(host.toLowerCase())
+}
+
+/**
+ * 本机自己的地址集合（回环 + 各网卡地址）。
+ *
+ * 每次现算：换了网络（插网线、切 WiFi）之后 IP 会变，缓存住就会在用户最需要
+ * 它的时候拒绝正确的来源。
+ */
+function ownHosts(env) {
+  const hosts = new Set(['127.0.0.1', 'localhost', '::1', env?.listener?.host ?? ''])
+  try {
+    for (const entries of Object.values(networkInterfaces())) {
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        if (typeof entry?.address === 'string') hosts.add(entry.address.toLowerCase())
+      }
+    }
+  } catch {
+    /* 枚举失败就只认回环 —— 保守方向是对的。 */
+  }
+  hosts.delete('')
+  hosts.delete('0.0.0.0')
+  return hosts
+}
+
+/** 私有网段（RFC1918 + CGNAT）。与 src/network.js 的判定保持一致。 */
+function isPrivateHost(host) {
+  const parts = host.split('.').map((piece) => Number(piece))
+  if (parts.length !== 4 || parts.some((piece) => !Number.isInteger(piece))) return false
+  const [a, b] = parts
+  if (a === 10) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
+}
+
+/**
  * 某把 key 对外提供的模型清单。
  *
  * `env.liveModels` 是上一次读到的上游目录（`region\0modelId` 集合）。有它时先把
@@ -717,6 +1318,107 @@ function pruneStoredSelections(env) {
  * 宣称提供那个模型。没有它（还没读过目录）时按原样投影，不能因为一次读失败就把
  * 用户的清单清空。
  */
+/**
+ * 一条 peer 的对外投影。
+ *
+ * `secret` 打码，与 keys 的做法一致：设置页只需要知道「有凭据」，要明文得走
+ * 单独的 reveal。区别在于 peers 的凭据**是别人给的**，泄露的后果是把别人授权给
+ * 你的额度转手，所以更不能随手整表返回。
+ */
+function publicPeer(peer) {
+  return {
+    id: peer.id,
+    label: peer.label,
+    baseUrl: peer.baseUrl,
+    masked: maskSecret(peer.secret),
+    ...(peer.addedAt === undefined ? {} : { addedAt: peer.addedAt }),
+    models: peer.models ?? [],
+  }
+}
+
+/**
+ * 本机在配对申请里自报的名字。
+ *
+ * 对方在批准界面看到的就是它。取不到主机名时给一个中性值，不要因为这个失败。
+ */
+function defaultDeviceName() {
+  try {
+    return hostname().slice(0, 64)
+  } catch {
+    return 'dsh device'
+  }
+}
+
+/**
+ * 配对：接收方在没有 key 的情况下申请、领取。
+ *
+ * 只登记与领取，**不发凭据** —— 发不发、发什么，由用户在本机设置页决定
+ * （见 `adminApprovePairing`）。
+ *
+ * @param req Node 请求
+ * @param res Node 响应
+ * @param url 解析后的 URL
+ * @param path 归一化路径
+ * @param env 插件环境
+ */
+async function handlePairing(req, res, url, path, env) {
+  /*
+   * 没开局域网访问时，这个接口整体不存在。
+   *
+   * 返回 404 而不是 403：403 等于告诉对方「这里有配对接口，只是没开」，
+   * 那本身就是一条不该泄露的信息。
+   */
+  if (env.config.allowLan !== true) {
+    sendJson(res, 404, { error: { message: 'not found', type: 'invalid_request_error', code: 'not_found' } })
+    return
+  }
+
+  const registry = env.pairing
+  if (registry === undefined) {
+    sendJson(res, 503, { error: { message: 'pairing is not available on this gateway', type: 'api_error', code: 'pairing_unavailable' } })
+    return
+  }
+
+  const method = req.method ?? 'GET'
+
+  if (path === '/pair/request') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: { message: 'use POST', type: 'invalid_request_error', code: 'method_not_allowed' } })
+      return
+    }
+    const body = await readJsonBody(req)
+    const created = registry.request({ deviceName: body?.deviceName })
+    if (created.error !== undefined) {
+      sendJson(res, 400, { error: { message: created.error, type: 'invalid_request_error', code: 'pairing_rejected' } })
+      return
+    }
+    sendJson(res, 200, {
+      nonce: created.nonce,
+      expiresAt: created.expiresAt,
+      ttlMs: PAIR_TTL_MS,
+      note: 'approve this on the machine running the gateway; then claim with this nonce',
+    })
+    return
+  }
+
+  if (method !== 'GET') {
+    sendJson(res, 405, { error: { message: 'use GET', type: 'invalid_request_error', code: 'method_not_allowed' } })
+    return
+  }
+  const nonce = url.searchParams.get('nonce') ?? ''
+  const claimed = registry.claim(nonce)
+  if (claimed.error !== undefined) {
+    sendJson(res, 404, { error: { message: claimed.error, type: 'invalid_request_error', code: 'pairing_unknown' } })
+    return
+  }
+  if (claimed.status === 'pending') {
+    /* 还没批。接收方据此继续等，而不是当成失败。 */
+    sendJson(res, 202, { status: 'pending', note: 'waiting for approval on the gateway machine' })
+    return
+  }
+  sendJson(res, 200, { status: 'approved', ...claimed.grant })
+}
+
 function keyCatalog(keyEntry, env) {
   const selections = keyEntry.selections ?? []
   const live = env.liveModels
@@ -959,6 +1661,19 @@ function sessionSelectionOf(ctx) {
 function describeSelection(selection) {
   if (selection === undefined || selection === null) return null
   return { provider: selection.provider, model: selection.model }
+}
+
+/**
+ * 测试用入口：直接问「这个来源在某档策略下是否放行」。
+ *
+ * 不经过 HTTP，所以测试不必为每一档策略改全局配置再重启插件。生产代码不走它。
+ *
+ * @param origin 页面来源
+ * @param env 只需 `config.originPolicy`
+ */
+export function originPolicyForTest(origin, env) {
+  if (loopbackOriginHost(origin)) return true
+  return matchesOriginPolicy(origin, env)
 }
 
 export { PREFIX, ADMIN_PREFIX, normalizeConfig }

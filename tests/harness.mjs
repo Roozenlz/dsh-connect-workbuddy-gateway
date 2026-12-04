@@ -1201,6 +1201,221 @@ console.log('\n== 上游取消勾选后，残留的勾选要同步剪掉 ==')
   check('空目录会剪光（调用方需自行判断是否刷新成功）', emptyKept.kept.length === 0)
 }
 
+console.log('\n== 跨站来源必须被拦 ==')
+{
+  /*
+   * 网关只认 API key，没有 DSH 那套「会话 + 同源」的访问检查。少了 Origin 检查
+   * 时，任何网页只要拿到 key 就能直接调用 —— 浏览器发跨站请求必定带 Origin，
+   * 而原本没人看它。
+   *
+   * 规则是**只封网页这一条路**：命令行客户端根本不发 Origin，所以一律放行。
+   */
+  const ask = async (originHeader) => {
+    const headers = { Authorization: `Bearer ${firstKey}` }
+    if (originHeader !== undefined) headers.Origin = originHeader
+    const response = await fetch(`${GATEWAY}/v1/models`, { headers })
+    return response.status
+  }
+
+  check('不带 Origin 放行（curl / SDK）', (await ask(undefined)) === 200)
+  check('本机页面放行', (await ask('http://127.0.0.1:9704')) === 200)
+  check('localhost 放行', (await ask('http://localhost:3000')) === 200)
+  /* 默认策略 loopback：本机之外一律拒，局域网 IP 也一样。 */
+  check('默认策略下局域网 IP 被拒', (await ask('http://192.168.31.107:9704')) === 403, String(await ask('http://192.168.31.107:9704')))
+
+  check('恶意站点被拒', (await ask('http://evil.example')) === 403, String(await ask('http://evil.example')))
+  check('公网站点被拒', (await ask('https://attacker.test')) === 403)
+  check('同网段他人的页面被拒', (await ask('http://192.168.31.99:8080')) === 403, String(await ask('http://192.168.31.99:8080')))
+
+  /* 被拒的请求不该走到鉴权 —— 用一把错 key + 恶意 Origin，仍应是 403 而不是 401。 */
+  const wrongKeyEvilOrigin = await fetch(`${GATEWAY}/v1/models`, {
+    headers: { Authorization: 'Bearer wbg-wrong', Origin: 'http://evil.example' },
+  })
+  check('先拦来源再谈鉴权', wrongKeyEvilOrigin.status === 403, String(wrongKeyEvilOrigin.status))
+
+  /* 错误体带可读的错误码，用户能据此判断是自己配错了什么。 */
+  const body = await wrongKeyEvilOrigin.json().catch(() => ({}))
+  check('错误码是 origin_not_allowed', body.error?.code === 'origin_not_allowed', JSON.stringify(body))
+
+  /* POST 同样要拦 —— 只有 GET 被拦等于没拦。 */
+  const postEvil = await fetch(`${GATEWAY}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${firstKey}`, Origin: 'http://evil.example' },
+    body: JSON.stringify({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+  check('POST 也被拦', postEvil.status === 403, String(postEvil.status))
+}
+
+console.log('\n== Origin 策略三档 ==')
+{
+  /*
+   * 「另一台设备上的网页算不算自己人」没有唯一正确答案，所以做成设置项。
+   * 这里直接测判定函数，避免为每一档改全局配置再重启插件。
+   */
+  const { originPolicyForTest } = await import('../src/routes.js')
+  const askWith = (policy, origin) => originPolicyForTest(origin, { config: { originPolicy: policy, port: 8790 } })
+
+  /* loopback：只认本机。 */
+  check('loopback 放行 127.0.0.1', askWith('loopback', 'http://127.0.0.1:9704') === true)
+  check('loopback 放行 localhost', askWith('loopback', 'http://localhost:3000') === true)
+  check('loopback 拒局域网', askWith('loopback', 'http://192.168.31.107:9704') === false)
+
+  /* self：本机 + 指向本机地址的页面。 */
+  check('self 放行本机局域网 IP 页面', askWith('self', 'http://192.168.31.107:9704') === true, 'own host')
+  check('self 仍拒他人同网段', askWith('self', 'http://192.168.31.99:8080') === false)
+  check('self 仍拒公网', askWith('self', 'http://evil.example') === false)
+
+  /* lan：本机 + 任意私有网段。 */
+  check('lan 放行同网段页面', askWith('lan', 'http://192.168.31.99:8080') === true)
+  check('lan 放行 10.x 页面', askWith('lan', 'http://10.0.0.5:3000') === true)
+  check('lan 仍拒公网', askWith('lan', 'http://evil.example') === false)
+  check('lan 仍拒纯域名', askWith('lan', 'https://attacker.test') === false)
+
+  /* 没配策略时按最严处理 —— 新装用户不该默认对着网段开门。 */
+  check('缺省按 loopback', originPolicyForTest('http://192.168.31.107:9704', { config: {} }) === false)
+}
+
+console.log('\n== 局域网配对：申请 → 本机批准 → 领取 ==')
+{
+  /*
+   * 用户要的是「另一台设备装上插件就能用这台机器的模型」。
+   *
+   * 安全性全部压在「凭据只在用户本机批准后才发出」这一点上，所以测试重点不是
+   * 流程能不能走通，而是**没有批准时什么都拿不到**。
+   */
+  const { createPairingRegistry, PAIR_TTL_MS, MAX_PENDING } = await import('../src/pairing.js')
+
+  let clock = 1_000_000
+  const registry = createPairingRegistry({ now: () => clock })
+
+  /* 1) 申请：只登记，不给凭据。 */
+  const made = registry.request({ deviceName: 'phone' })
+  check('申请拿到 nonce', typeof made.nonce === 'string' && made.nonce.length > 0)
+  check('申请不返回凭据', made.secret === undefined && made.grant === undefined, JSON.stringify(Object.keys(made)))
+
+  /* 2) 没批准时领取只得到 pending。 */
+  const early = registry.claim(made.nonce)
+  check('未批准时是 pending', early.status === 'pending', JSON.stringify(early))
+  check('pending 不带 grant', early.grant === undefined)
+
+  /* 3) 批准后能领到。 */
+  const grant = { baseUrl: 'http://192.168.31.107:8790', secret: 'wbg-test', models: [{ id: 'a' }] }
+  check('批准成功', registry.approve(made.nonce, grant).ok === true)
+  const got = registry.claim(made.nonce)
+  check('领到凭据', got.status === 'approved' && got.grant?.secret === 'wbg-test', JSON.stringify(got.status))
+  check('凭据里有 baseUrl', typeof got.grant?.baseUrl === 'string')
+
+  /* 4) 只能领一次 —— 领完即删，防重放。 */
+  check('同一 nonce 不能领第二次', registry.claim(made.nonce).error !== undefined, JSON.stringify(registry.claim(made.nonce)))
+
+  /* 5) 重复批准要被拒（不能偷偷换掉已经发出去的那份）。 */
+  const again = registry.request({ deviceName: 'tab' })
+  registry.approve(again.nonce, grant)
+  check('重复批准被拒', registry.approve(again.nonce, { secret: 'evil' }).error !== undefined)
+
+  /* 6) TTL：过期后既不能批也不能领。 */
+  const stale = registry.request({ deviceName: 'old' })
+  clock += PAIR_TTL_MS + 1
+  check('过期后批准失败', registry.approve(stale.nonce, grant).error !== undefined)
+  check('过期后领取失败', registry.claim(stale.nonce).error !== undefined)
+
+  /* 7) 上限：灌不爆内存。 */
+  clock += PAIR_TTL_MS * 2
+  for (let index = 0; index < MAX_PENDING; index += 1) registry.request({ deviceName: `d${index}` })
+  const overflow = registry.request({ deviceName: 'overflow' })
+  check('超过上限被拒', overflow.error !== undefined, JSON.stringify(overflow))
+
+  /* 8) 参数校验。 */
+  check('空设备名被拒', createPairingRegistry({ now: () => clock }).request({ deviceName: '' }).error !== undefined)
+  check('缺设备名被拒', createPairingRegistry({ now: () => clock }).request({}).error !== undefined)
+
+  /* 9) 拒绝后不能领。 */
+  const denied = registry.request({ deviceName: 'nope' })
+  registry.deny(denied.nonce)
+  check('拒绝后领取失败', registry.claim(denied.nonce).error !== undefined)
+}
+
+console.log('\n== 配对接口不在鉴权之下，但受 allowLan 控制 ==')
+{
+  /*
+   * 配对接口必须能在**没有 key** 时访问（那是接收方要来的东西），所以它排在
+   * 鉴权之前。但没开局域网时它整体不该存在 —— 404 而不是 403，因为 403 等于
+   * 承认「这里有个配对接口，只是没开」。
+   */
+  const response = await fetch(`${GATEWAY}/pair/request`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceName: 'probe' }),
+  })
+  /* 测试环境默认 allowLan 关闭 → 应 404，且不是 401（说明没走鉴权）。 */
+  check('没开局域网时配对 404', response.status === 404, String(response.status))
+  check('不是 401（说明未走鉴权）', response.status !== 401, String(response.status))
+}
+
+console.log('\n== 广播地址计算 ==')
+{
+  const { directedBroadcast } = await import('../src/discovery.js')
+  check('/24 广播地址', directedBroadcast('192.168.31.107', '255.255.255.0') === '192.168.31.255', directedBroadcast('192.168.31.107', '255.255.255.0'))
+  check('/8 广播地址', directedBroadcast('10.0.0.5', '255.0.0.0') === '10.255.255.255', directedBroadcast('10.0.0.5', '255.0.0.0'))
+  check('/20 广播地址', directedBroadcast('172.20.144.1', '255.255.240.0') === '172.20.159.255', directedBroadcast('172.20.144.1', '255.255.240.0'))
+  check('非法输入返回 undefined', directedBroadcast('bad', 'mask') === undefined)
+}
+
+console.log('\n== 两种角色模式 ==')
+{
+  /*
+   * 用户要求：两种模式二选一，选了一种就把另一种的配置项全部隐藏。
+   *
+   * 这里测的是**后端的行为边界**（界面的显示由 client.js 决定）：
+   *   - 模式只接受两个值
+   *   - client 模式下不监听、不发现、不提供配对接口
+   *   - client 模式下会暴露 peers（已接入的网关）
+   */
+  const state = await adminGet('/state')
+  check('state 报出模式', state.body.mode === 'upstream', String(state.body.mode))
+  check('带模式选项', Array.isArray(state.body.modeChoices) && state.body.modeChoices.length === 2)
+  check('上游模式没有 peers', Array.isArray(state.body.peers) && state.body.peers.length === 0)
+
+  /* 非法模式值要被拒。 */
+  for (const bad of ['', 'xxx', 'CLIENT', null, 123]) {
+    const response = await adminPost('/config/mode', { mode: bad })
+    check(`拒绝非法模式 ${JSON.stringify(bad)}`, response.status === 400, String(response.status))
+  }
+
+  /* 上游模式下，接收方那几个接口不该工作。 */
+  for (const route of ['/peers/scan', '/peers/request', '/peers/claim']) {
+    const response = await adminPost(route, {})
+    check(`上游模式拒绝 ${route}`, response.status === 400, String(response.status))
+  }
+}
+
+console.log('\n== client 模式的凭据管理 ==')
+{
+  /*
+   * peers 存在与 keys 同一个文件里，但语义相反：
+   *   keys  = 我发给别人的凭据
+   *   peers = 别人发给我的凭据
+   * 混在一起会让「撤销」变得含糊，所以字段分开。
+   */
+  const { normalizePeers, publicPeerShape } = await import('../src/peers.js')
+
+  const cleaned = normalizePeers([
+    { baseUrl: 'http://192.168.31.107:8790', secret: 'wbg-a', label: 'desk', models: [{ id: 'm1' }] },
+    /* 同一个地址+凭据重复 → 只留一条。 */
+    { baseUrl: 'http://192.168.31.107:8790', secret: 'wbg-a', label: 'dupe' },
+    /* 缺字段 → 丢弃。 */
+    { baseUrl: '', secret: 'x' },
+    { baseUrl: 'http://x', secret: '' },
+    null,
+  ])
+  check('去掉重复与坏条目', cleaned.length === 1, String(cleaned.length))
+  check('保留模型缓存', cleaned[0]?.models?.length === 1, JSON.stringify(cleaned[0]?.models))
+
+  /* 尾部斜杠要被规范化，否则拼出来的 URL 会有 //。 */
+  const trailing = normalizePeers([{ baseUrl: 'http://192.168.31.107:8790/', secret: 's' }])
+  check('去掉尾部斜杠', trailing[0]?.baseUrl === 'http://192.168.31.107:8790', trailing[0]?.baseUrl)
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {
