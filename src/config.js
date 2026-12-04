@@ -160,7 +160,15 @@ export function normalizeConfig(value) {
   return { version: CONFIG_VERSION, keys }
 }
 
-/** 规整一把 key。`secret` 缺失的条目直接丢弃（不能用的 key 不该留在表里）。 */
+/**
+ * 规整一把 key。`secret` 缺失的条目直接丢弃（不能用的 key 不该留在表里）。
+ *
+ * `sharedWith` 是**这把 key 是分享给谁用的**。只有通过局域网配对发出去的 key 才有
+ * 这个字段；自己手动建的 key 没有。
+ *
+ * 为什么必须记：不记的话，分享出去之后就看不出「哪把 key 给了哪台设备」，
+ * 于是既不能撤销某一次分享（不知道该删哪个），也不能在撤销时连带删掉那把 key。
+ */
 function normalizeKey(entry) {
   if (entry === null || typeof entry !== 'object') return undefined
   const secret = typeof entry.secret === 'string' ? entry.secret.trim() : ''
@@ -174,7 +182,25 @@ function normalizeKey(entry) {
     ...(typeof entry.lastUsedAt === 'number' ? { lastUsedAt: entry.lastUsedAt } : {}),
     /* `seeded` 记录「已经自动补过模型勾选」，见 index.js 的 ensureSeeded。 */
     ...(entry.seeded === true ? { seeded: true } : {}),
+    ...(normalizeSharedWith(entry.sharedWith) === undefined ? {} : { sharedWith: normalizeSharedWith(entry.sharedWith) }),
     selections: normalizeSelections(entry.selections),
+  }
+}
+
+/**
+ * 规整「分享给谁」。
+ *
+ * `deviceName` 可以为空（对方没填），`address` 是服务端从 socket 看到的对端 IP ——
+ * 它才是可靠的那个标识，所以至少要有它。
+ */
+function normalizeSharedWith(value) {
+  if (value === null || typeof value !== 'object') return undefined
+  const address = typeof value.address === 'string' ? value.address.trim() : ''
+  if (address === '') return undefined
+  return {
+    deviceName: typeof value.deviceName === 'string' ? value.deviceName.trim().slice(0, 64) : '',
+    address,
+    sharedAt: typeof value.sharedAt === 'number' ? value.sharedAt : Date.now(),
   }
 }
 

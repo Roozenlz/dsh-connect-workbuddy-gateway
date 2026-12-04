@@ -553,7 +553,81 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
 
-      sendJson(res, 200, { ok: true, keyId: created.id, models: grant.models.length, baseUrl })
+      /*
+       * **把这把 key 分享给了谁记下来。**
+       *
+       * 不记的话，分享出去之后就看不出「哪把 key 在哪台设备上」，于是既没法在
+       * 界面上撤销某一次分享（不知道删哪个），也没法在撤销时连带删掉那把 key。
+       *
+       * 记在批准成功之后：批准失败时上面已经把 key 删了，不该留下一条指向空
+       * key 的分享记录。
+       */
+      const record = readConfig()
+      const target = record.keys.find((entry) => entry.id === created.id)
+      if (target !== undefined) {
+        target.sharedWith = {
+          deviceName: approved.deviceName ?? '',
+          address: approved.address ?? '',
+          sharedAt: Date.now(),
+        }
+        writeConfig(record)
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        keyId: created.id,
+        models: grant.models.length,
+        baseUrl,
+        sharedWith: target?.sharedWith,
+      })
+      return
+    }
+    if (method === 'POST' && path === '/share/revoke') {
+      /*
+       * 撤销一次分享。
+       *
+       * **同时删掉那把 key** —— 用户的要求是「撤销了分享，绑定的 key 一起删」。
+       * 这不是快捷方式而是语义问题：那把 key 的存在意义就是「给那台设备用」，
+       * 留着它等于留一把没人管的凭据。想只停用不删除，用 key 自己的「停用」。
+       */
+      const body = await readJsonBody(req)
+      const keyId = typeof body?.keyId === 'string' ? body.keyId.trim() : ''
+      if (keyId === '') {
+        sendJson(res, 400, { error: 'keyId is required' })
+        return
+      }
+      const config = readConfig()
+      const target = config.keys.find((entry) => entry.id === keyId)
+      if (target === undefined) {
+        sendJson(res, 404, { error: `no such key: ${keyId}` })
+        return
+      }
+      config.keys = config.keys.filter((entry) => entry.id !== keyId)
+      writeConfig(config)
+      sendJson(res, 200, {
+        ok: true,
+        revoked: { id: target.id, label: target.label, sharedWith: target.sharedWith },
+        keys: publicKeys(readConfig(), env),
+      })
+      return
+    }
+    if (method === 'POST' && path === '/pair/cancel') {
+      /*
+       * 本机取消一个**待批准**的请求。
+       *
+       * 之前只能「拒绝」，而拒绝只对还没批准的请求有意义；批准之后那条记录已经
+       * 变成「等对方来领」，界面上还挂着，用户看着像卡住了。这里让两种状态都能
+       * 清掉：待批准的丢弃，已批准但还没领的也丢弃（对方再来领会拿到 404，
+       * 重新申请即可）。
+       */
+      const body = await readJsonBody(req)
+      const nonce = typeof body?.nonce === 'string' ? body.nonce.trim() : ''
+      const cancelled = env.pairing?.deny(nonce)
+      if (cancelled?.error !== undefined) {
+        sendJson(res, 404, { error: cancelled.error })
+        return
+      }
+      sendJson(res, 200, { ok: true })
       return
     }
     if (method === 'POST' && path === '/pair/deny') {
@@ -710,6 +784,18 @@ async function dispatchAdmin(req, res, ctx, env) {
       })
       return
     }
+    if (method === 'POST' && path === '/peers/reset') {
+      /*
+       * 放弃本机当前这次等待，回到「可以重新申请」的状态。
+       *
+       * 用在申请失效之后：nonce 过期、被对方取消、或已经被领过。没有这个接口
+       * 时，界面会一直挂着「等待批准」，而那个 nonce 已经没用了 —— 用户除了重装
+       * 没有别的办法。
+       */
+      env.pendingPairing = undefined
+      sendJson(res, 200, { ok: true })
+      return
+    }
     if (method === 'POST' && path === '/peers/claim') {
       /*
        * 领取被批准的结果并保存成一个 peer。
@@ -738,7 +824,15 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
       if (result.error !== undefined) {
-        sendJson(res, 400, { error: result.error })
+        /*
+         * **失败时把这次等待清掉。**
+         *
+         * 否则界面会一直停在「等待批准」，而那个 nonce 已经没用了 —— 用户唯一
+         * 能做的就是重装。清掉之后设置页会重新给出「申请接入」的入口，重新申请
+         * 会拿到新 nonce，流程照走。
+         */
+        env.pendingPairing = undefined
+        sendJson(res, 400, { error: result.error, retryable: result.retryable === true })
         return
       }
 
@@ -1012,6 +1106,22 @@ async function adminState(ctx, env) {
       listening: env.listener?.listening === true,
       ...(env.listener?.error === undefined ? {} : { error: env.listener.error }),
     },
+    /*
+     * 已经分享出去的凭据（每把带 `sharedWith` 的 key 一条）。
+     *
+     * 用户要能看到「我把模型分享给了谁」，并且能撤销。撤销连带删除那把 key。
+     */
+    shares: readConfig().keys
+      .filter((entry) => entry.sharedWith !== undefined)
+      .map((entry) => ({
+        keyId: entry.id,
+        label: entry.label,
+        enabled: entry.enabled !== false,
+        deviceName: entry.sharedWith.deviceName,
+        address: entry.sharedWith.address,
+        sharedAt: entry.sharedWith.sharedAt,
+        models: buildCatalog(entry.selections ?? [], publicAccounts(env)).map((model) => model.name),
+      })),
     /*
      * 局域网发现与配对。
      *
@@ -1437,6 +1547,19 @@ function publicPeer(peer) {
 }
 
 /**
+ * 对端地址（去掉 IPv6 映射前缀）。
+ *
+ * `::ffff:192.168.31.5` 这种是 IPv4 映射到 IPv6 的形式，剥掉前缀用户才认得。
+ *
+ * @param req Node 请求
+ */
+function peerAddressOf(req) {
+  const raw = req?.socket?.remoteAddress
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/^::ffff:/u, '').trim()
+}
+
+/**
  * 本机在配对申请里自报的名字。
  *
  * 对方在批准界面看到的就是它。取不到主机名时给一个中性值，不要因为这个失败。
@@ -1487,7 +1610,14 @@ async function handlePairing(req, res, url, path, env) {
       return
     }
     const body = await readJsonBody(req)
-    const created = registry.request({ deviceName: body?.deviceName })
+    /*
+     * 来源地址由**服务端从 socket 取**，不接受客户端自报 —— 自报的值想填什么都行，
+     * 而 IP 是唯一能对上「网络里哪一台」的标识。
+     */
+    const created = registry.request({
+      deviceName: body?.deviceName,
+      address: peerAddressOf(req),
+    })
     if (created.error !== undefined) {
       sendJson(res, 400, { error: { message: created.error, type: 'invalid_request_error', code: 'pairing_rejected' } })
       return

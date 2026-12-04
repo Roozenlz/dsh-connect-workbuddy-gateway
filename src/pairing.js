@@ -61,13 +61,18 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
    * 就行，不该让一次配对因为一个显示名而失败。之前这里返回 400，结果手动填地址
    * 那条路径（不带设备名）直接报 `deviceName is required` —— 用户什么都没做错。
    *
-   * @param input `{ deviceName?, nonce? }`
+   * `address` 是**服务端从 socket 拿到的对端地址**，不用客户端上报（上报的值可以
+   * 随便填）。它和设备名一起构成「这是谁」的唯一可靠标识：设备名可能为空、
+   * 可能两台机器同名，而 IP 至少能对上网络里的哪一台。
+   *
+   * @param input `{ deviceName?, address? }`
    * @returns `{ nonce, expiresAt }` 或 `{ error }`
    */
   function request(input) {
     sweep()
     const raw = typeof input?.deviceName === 'string' ? input.deviceName.trim() : ''
-    const deviceName = raw === '' ? 'a device' : raw.slice(0, 64)
+    const deviceName = raw === '' ? '' : raw.slice(0, 64)
+    const address = typeof input?.address === 'string' ? input.address.trim().replace(/^::ffff:/u, '') : ''
 
     if (pending.size >= MAX_PENDING) {
       /* 满了就不收新的：拒绝比静默丢更诚实，接收方知道要等人处理。 */
@@ -82,6 +87,7 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
     const entry = {
       nonce,
       deviceName,
+      address,
       createdAt: now(),
       expiresAt: now() + PAIR_TTL_MS,
       /* 'pending' → 用户批准 → 'approved'；批准后带一份要交出去的东西。 */
@@ -89,15 +95,19 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
       grant: undefined,
     }
     pending.set(nonce, entry)
-    logger?.info?.(`workbuddy-gateway: pairing request from "${deviceName}"`)
+    logger?.info?.(`workbuddy-gateway: pairing request from ${describeRequester(entry)}`)
     return { nonce, expiresAt: entry.expiresAt }
   }
 
   /**
    * 本机批准一个请求，把「要交给对方的东西」挂上去。
    *
+   * 返回值带上**申请方是谁**，好让调用方把它记进那把新 key 里 —— 否则分享出去
+   * 之后就再也说不清「这把 key 给了谁」，也就无从撤销。
+   *
    * @param nonce 请求 id
    * @param grant `{ baseUrl, secret, keyLabel, models }`
+   * @returns `{ ok, deviceName, address }` 或 `{ error }`
    */
   function approve(nonce, grant) {
     const entry = pending.get(nonce)
@@ -110,7 +120,7 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
     entry.status = 'approved'
     entry.grant = grant
     entry.approvedAt = now()
-    return { ok: true }
+    return { ok: true, deviceName: entry.deviceName, address: entry.address }
   }
 
   /**
@@ -142,6 +152,7 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
     return sweep().map((entry) => ({
       nonce: entry.nonce,
       deviceName: entry.deviceName,
+      address: entry.address,
       createdAt: entry.createdAt,
       expiresAt: entry.expiresAt,
       status: entry.status,
@@ -149,6 +160,23 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
   }
 
   return { request, approve, claim, deny, list }
+}
+
+/**
+ * 「这是谁」的一行可读描述：设备名 + 地址。
+ *
+ * 设备名可能为空（对方没填、或取不到主机名），地址是我们自己从 socket 看到的，
+ * 所以至少有它。两者都缺时才退成 `a device`。
+ *
+ * @param entry 一条配对记录
+ */
+export function describeRequester(entry) {
+  const name = typeof entry?.deviceName === 'string' ? entry.deviceName.trim() : ''
+  const address = typeof entry?.address === 'string' ? entry.address.trim() : ''
+  if (name !== '' && address !== '') return `"${name}" (${address})`
+  if (name !== '') return `"${name}"`
+  if (address !== '') return address
+  return 'a device'
 }
 
 /**

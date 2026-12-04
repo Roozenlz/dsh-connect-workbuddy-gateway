@@ -124,6 +124,19 @@ window.__ModuleLoader__.load({
         pairingShareName: '本机名称',
         pairingShareNameHint: '对方在列表里会看到这个名字，留空则只显示 IP。',
         pairingSaveName: '保存名称',
+        /* 已分享的凭据 */
+        shares: '已分享出去的凭据',
+        sharesEmpty: '还没有分享给任何设备',
+        shareDevice: '设备',
+        shareAddress: '地址',
+        shareWhen: '分享于',
+        shareRevoke: '撤销分享',
+        shareRevoking: '撤销中…',
+        shareKeyNote: '撤销会**同时删除**那把专用 key（它唯一的用途就是给这台设备）。',
+        shareAndKey: '同时删除 key',
+        unknownDevice: '未知设备',
+        pairingRetry: '这个申请已失效，请重新申请',
+        peersRetry: '重新申请',
         /* 运行模式 */
         mode: '运行模式',
         modeHint: '两种角色做的事完全不同，配置项也不重叠。切换后插件会重启。',
@@ -282,6 +295,19 @@ window.__ModuleLoader__.load({
         pairingShareName: 'Machine name',
         pairingShareNameHint: 'Other devices see this in their list; leave empty to show only the IP.',
         pairingSaveName: 'Save name',
+        /* Issued credentials */
+        shares: 'Shared credentials',
+        sharesEmpty: 'Nothing has been shared yet',
+        shareDevice: 'Device',
+        shareAddress: 'Address',
+        shareWhen: 'Shared at',
+        shareRevoke: 'Revoke',
+        shareRevoking: 'Revoking...',
+        shareKeyNote: 'Revoking also deletes that dedicated key, whose only purpose was this device.',
+        shareAndKey: 'and delete the key',
+        unknownDevice: 'unknown device',
+        pairingRetry: 'This request expired; start a new one',
+        peersRetry: 'Request again',
         /* Run mode */
         mode: 'Run mode',
         modeHint: 'The two roles do different things, and their settings do not overlap. Switching reloads the plugin.',
@@ -1220,9 +1246,10 @@ window.__ModuleLoader__.load({
      * 这一屏是「谁可以拿走我的模型额度」的唯一决策点，所以它把三件事摆明：
      * 谁在申请、要分享哪些模型、会新建一把专用 key。
      */
-    function PairingCard({ state, t, onApprove, onDeny, onSaveShareName }) {
+    function PairingCard({ state, t, onApprove, onDeny, onSaveShareName, onRevoke }) {
       const pairing = state?.pairing ?? {}
       const pending = Array.isArray(pairing.pending) ? pairing.pending : []
+      const shares = Array.isArray(state?.shares) ? state.shares : []
       const keys = Array.isArray(state?.keys) ? state.keys : []
 
       /* 正在批准哪一个（展开模型勾选）。 */
@@ -1233,6 +1260,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const [done, setDone] = useState(undefined)
       const [shareName, setShareName] = useState(pairing.shareName ?? '')
+      /* 正在撤销哪一个分享（要二次确认：它会连带删掉那把 key）。 */
+      const [revoking, setRevoking] = useState(undefined)
 
       useEffect(() => {
         if (busy) return
@@ -1271,6 +1300,25 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /*
+       * 撤销分享。
+       *
+       * 两步：先点「撤销分享」展开确认（因为会连带删掉那把 key），再点确认才真删。
+       * 不做二次确认的话，一次误点就把别人正在用的访问断了。
+       */
+      const revoke = async (keyId2) => {
+        setBusy(true)
+        setError(undefined)
+        try {
+          await onRevoke(keyId2)
+          setRevoking(undefined)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setBusy(false)
+        }
+      }
+
       return h('div', { className: 'wbg-card wbg-card-soft' },
         h('div', { className: 'wbg-row' },
           h('strong', { className: 'wbg-sec-title' }, t.pairing),
@@ -1299,7 +1347,11 @@ window.__ModuleLoader__.load({
             style: { borderTop: '1px solid var(--dsw-alias-border-l1, #eee)', paddingTop: 10 },
           },
             h('div', { className: 'wbg-row' },
-              h('span', null, `${t.pairingFrom}「${entry.deviceName}」`),
+              h('span', null, `${t.pairingFrom}「${entry.deviceName || t.unknownDevice}」`),
+              /* 地址是我们从 socket 看到的，设备名可能是空的 —— 它才是可靠标识。 */
+              entry.address === undefined || entry.address === ''
+                ? null
+                : h('span', { className: 'wbg-caption wbg-mono' }, entry.address),
               h('span', { className: 'wbg-spacer' }),
               h('span', { className: 'wbg-caption' },
                 `${t.pairingExpires} ${new Date(entry.expiresAt).toLocaleTimeString()}`),
@@ -1371,6 +1423,55 @@ window.__ModuleLoader__.load({
         error === undefined ? null : h('div', { className: 'wbg-alert wbg-alert-error' },
           h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
           h('span', { className: 'wbg-alert-body' }, error)),
+
+        /* 已分享出去的凭据：能看到给了谁，并且能撤销。 */
+        h('div', { className: 'wbg-field', style: { marginTop: 12 } },
+          h('span', null, t.shares),
+          shares.length === 0
+            ? h('p', { className: 'wbg-caption' }, t.sharesEmpty)
+            : h('div', null, shares.map((share) => h('div', {
+              key: share.keyId,
+              style: { borderTop: '1px solid var(--dsw-alias-border-l1, #eee)', paddingTop: 8, marginTop: 8 },
+            },
+              h('div', { className: 'wbg-row' },
+                h('span', null, share.deviceName === '' ? t.unknownDevice : share.deviceName),
+                h('span', { className: 'wbg-caption wbg-mono' }, share.address),
+                h('span', { className: 'wbg-spacer' }),
+                h('span', { className: 'wbg-caption' },
+                  `${t.shareWhen} ${new Date(share.sharedAt).toLocaleString()}`),
+              ),
+              h('div', { className: 'wbg-chips', style: { marginTop: 4 } },
+                (share.models ?? []).map((name) => h('span', { key: name, className: 'wbg-chip wbg-mono' }, name)),
+              ),
+
+              revoking === share.keyId
+                ? h('div', { className: 'wbg-row', style: { marginTop: 6 } },
+                  h('span', { className: 'wbg-caption' }, t.shareKeyNote),
+                  h('span', { className: 'wbg-spacer' }),
+                  h('button', {
+                    type: 'button',
+                    className: 'wbg-btn wbg-btn-sm',
+                    onClick: () => setRevoking(undefined),
+                    disabled: busy,
+                  }, t.pairingCancel),
+                  h('button', {
+                    type: 'button',
+                    className: 'wbg-btn wbg-btn-sm wbg-btn-danger',
+                    onClick: () => revoke(share.keyId),
+                    disabled: busy,
+                  }, busy ? t.shareRevoking : t.shareRevoke),
+                )
+                : h('div', { className: 'wbg-row', style: { marginTop: 6 } },
+                  h('span', { className: 'wbg-spacer' }),
+                  h('button', {
+                    type: 'button',
+                    className: 'wbg-btn wbg-btn-sm',
+                    onClick: () => setRevoking(share.keyId),
+                    disabled: busy,
+                  }, t.shareRevoke),
+                ),
+            ))),
+        ),
 
         /* 本机名称：对方在发现列表里靠它认出该连哪台。 */
         pairing.available === true
@@ -1463,7 +1564,7 @@ window.__ModuleLoader__.load({
      * 这里**没有**任何对外分享的控件 —— client 模式下本机不监听、不发现、不接受
      * 配对请求，那些配置项连同界面一起消失（见 src/routes.js 的 upstreamMode）。
      */
-    function PeersCard({ state, t, onScan, onRequest, onClaim, onRemove, onRefresh, onDiagnose }) {
+    function PeersCard({ state, t, onScan, onRequest, onClaim, onRemove, onRefresh, onDiagnose, onReset }) {
       const peers = Array.isArray(state?.peers) ? state.peers : []
       const pending = state?.pendingPairing
 
@@ -1557,6 +1658,17 @@ window.__ModuleLoader__.load({
               onClick: claim,
               disabled: busy,
             }, busy ? t.peersClaiming : t.peersClaim),
+            /*
+             * 「重新申请」：申请过期或已被领过时，用户不该只能看着一条报错。
+             * 清掉本机的等待态，回到可以重新申请的界面。
+             */
+            h('button', {
+              type: 'button',
+              className: 'wbg-btn wbg-btn-sm',
+              onClick: async () => { await onReset(); setNote(undefined); setError(undefined) },
+              disabled: busy,
+              style: { marginLeft: 6 },
+            }, t.peersRetry),
           ),
         ),
 
@@ -1801,6 +1913,17 @@ window.__ModuleLoader__.load({
         await reload()
       }, [reload])
 
+      /*
+       * 撤销一次分享。
+       *
+       * 后端会**连带删掉那把专用 key** —— 它存在的唯一目的就是给那台设备用，
+       * 留着等于留一把没人管的凭据。
+       */
+      const revokeShare = useCallback(async (keyId) => {
+        await adminPost('/share/revoke', { keyId })
+        await reload()
+      }, [reload])
+
       /* ── 模式切换与接收方动作 ─────────────────────────────────────── */
 
       const switchMode = useCallback(async (mode) => {
@@ -1830,6 +1953,17 @@ window.__ModuleLoader__.load({
           await reload()
           return
         }
+        await reload()
+      }, [reload])
+
+      /*
+       * 放弃当前这次等待，重新开始。
+       *
+       * 用于「申请已失效」的情形：过了 5 分钟、或被本机取消过。重开之后用户
+       * 会回到「找网关 / 填地址」那一步，而不是卡在一句报错上。
+       */
+      const resetPairing = useCallback(async () => {
+        await adminPost('/peers/reset', {})
         await reload()
       }, [reload])
 
@@ -1981,6 +2115,7 @@ window.__ModuleLoader__.load({
             onRemove: removePeer,
             onRefresh: refreshPeer,
             onDiagnose: diagnosePeers,
+            onReset: resetPairing,
           })
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
             h(PortCard, { state, t, onSave: savePort }),
@@ -1991,6 +2126,7 @@ window.__ModuleLoader__.load({
               onApprove: approvePairing,
               onDeny: denyPairing,
               onSaveShareName: saveShareName,
+              onRevoke: revokeShare,
             }),
             h(OriginCard, { state, t, onSave: saveOriginPolicy }),
           ),

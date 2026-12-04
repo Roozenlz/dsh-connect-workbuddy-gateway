@@ -1486,6 +1486,83 @@ console.log('\n== 手填网关地址的规整 ==')
   }
 }
 
+console.log('\n== 分享的撤销与身份 ==')
+{
+  /*
+   * 用户报的四个问题，根子都是「分享出去之后没留下记录」：
+   *   1. 没法撤销已分享的
+   *   2. 撤销时应该连带删掉那把 key
+   *   3. 接入方遇到 expired 没法重试
+   *   4. 本机看不到对方是谁，只有「a device」
+   */
+  const { createPairingRegistry, describeRequester } = await import('../src/pairing.js')
+
+  /* ④ 身份：地址来自服务端，设备名可空，但两者至少有一个能说清是谁。 */
+  check('设备名+地址', describeRequester({ deviceName: 'MacBook', address: '192.168.31.5' }) === '"MacBook" (192.168.31.5)', describeRequester({ deviceName: 'MacBook', address: '192.168.31.5' }))
+  check('只有地址', describeRequester({ deviceName: '', address: '192.168.31.5' }) === '192.168.31.5', describeRequester({ deviceName: '', address: '192.168.31.5' }))
+  check('只有设备名', describeRequester({ deviceName: 'Mac', address: '' }) === '"Mac"', describeRequester({ deviceName: 'Mac', address: '' }))
+  check('全都没有才退成 a device', describeRequester({}) === 'a device', describeRequester({}))
+
+  /* 批准时要把申请方信息带出来，供调用方记进 key。 */
+  const reg = createPairingRegistry({ now: () => 1000 })
+  const made = reg.request({ deviceName: 'MacBook', address: '192.168.31.5' })
+  const approved = reg.approve(made.nonce, { secret: 's' })
+  check('批准返回申请方名字', approved.deviceName === 'MacBook', JSON.stringify(approved))
+  check('批准返回申请方地址', approved.address === '192.168.31.5', JSON.stringify(approved))
+
+  /* 列表里也要有地址，否则界面显示不出「是谁」。 */
+  const reg2 = createPairingRegistry({ now: () => 1000 })
+  reg2.request({ deviceName: '', address: '10.0.0.9' })
+  const listed = reg2.list()
+  check('列表带地址', listed[0]?.address === '10.0.0.9', JSON.stringify(listed[0]))
+}
+
+console.log('\n== Key 上的 sharedWith 会被持久化 ==')
+{
+  const { normalizeConfig } = await import('../src/config.js')
+
+  const config = normalizeConfig({
+    keys: [
+      { id: 'k1', secret: 'wbg-a', label: 'LAN share', sharedWith: { deviceName: 'MacBook', address: '192.168.31.5', sharedAt: 123 } },
+      /* 没有地址的 sharedWith 无效 —— 地址才是可靠标识。 */
+      { id: 'k2', secret: 'wbg-b', label: 'x', sharedWith: { deviceName: 'no-address', address: '' } },
+      /* 手动建的 key 没有 sharedWith。 */
+      { id: 'k3', secret: 'wbg-c', label: 'mine' },
+    ],
+  })
+
+  const shared = config.keys.find((entry) => entry.id === 'k1')
+  check('保留 sharedWith', shared?.sharedWith?.address === '192.168.31.5', JSON.stringify(shared?.sharedWith))
+  check('保留设备名', shared?.sharedWith?.deviceName === 'MacBook')
+  check('无地址的 sharedWith 被丢弃', config.keys.find((entry) => entry.id === 'k2')?.sharedWith === undefined)
+  check('手动 key 没有 sharedWith', config.keys.find((entry) => entry.id === 'k3')?.sharedWith === undefined)
+}
+
+console.log('\n== 领取失败必须可重试 ==')
+{
+  /*
+   * 之前 404（过期/已领）被当成终止错误，界面只能停在那里。
+   * 现在标记 retryable，界面据此重新给出「申请接入」。
+   */
+  const { claimPairing } = await import('../src/peers.js')
+
+  const notFound = async () => ({ status: 404, ok: false, json: async () => ({ error: { message: 'unknown or expired pairing request' } }) })
+  const r1 = await claimPairing('http://x:1', 'nonce', notFound)
+  check('404 标为可重试', r1.retryable === true, JSON.stringify(r1))
+  check('404 有可读提示', typeof r1.error === 'string' && r1.error.includes('start a new request'), r1.error)
+
+  /* 202 是等待中，不是失败，也不该标 retryable。 */
+  const pending = async () => ({ status: 202, ok: true, json: async () => ({ note: 'waiting' }) })
+  const r2 = await claimPairing('http://x:1', 'nonce', pending)
+  check('202 是等待', r2.pending === true, JSON.stringify(r2))
+  check('202 不是错误', r2.error === undefined)
+
+  /* 网络错误也可重试。 */
+  const boom = async () => { throw new Error('ECONNREFUSED') }
+  const r3 = await claimPairing('http://x:1', 'nonce', boom)
+  check('网络错误可重试', r3.retryable === true, JSON.stringify(r3))
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

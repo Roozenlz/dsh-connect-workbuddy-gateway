@@ -196,7 +196,7 @@ export async function requestPairing(baseUrl, deviceName, fetchImpl = fetch) {
  */
 export async function claimPairing(baseUrl, nonce, fetchImpl = fetch) {
   const root = String(baseUrl ?? '').trim().replace(/\/+$/u, '')
-  if (root === '' || typeof nonce !== 'string' || nonce === '') return { error: 'baseUrl and nonce are required' }
+  if (root === '' || typeof nonce !== 'string' || nonce === '') return { error: 'baseUrl and nonce are required', retryable: true }
   try {
     const response = await fetchImpl(`${root}/pair/claim?nonce=${encodeURIComponent(nonce)}`, {
       signal: AbortSignal.timeout(8000),
@@ -208,11 +208,24 @@ export async function claimPairing(baseUrl, nonce, fetchImpl = fetch) {
     }
     const body = await response.json().catch(() => ({}))
     if (!response.ok) {
-      if (response.status === 404) return { error: 'this pairing request expired or was already claimed' }
+      /*
+       * 404 = 这个 nonce 已经没用了：要么过了 5 分钟有效期，要么本机刚取消过、
+       * 要么已经被领过。
+       *
+       * **这必须是可重试的。** 之前它被当成终止错误，界面就只能停在那里，用户
+       * 除了重装没有别的办法。现在标记 `retryable`，界面据此把「重新申请」的
+       * 入口重新给出来 —— 重新申请会拿一个新 nonce，流程照走。
+       */
+      if (response.status === 404) {
+        return {
+          error: 'this pairing request expired or was already claimed; start a new request',
+          retryable: true,
+        }
+      }
       return { error: body?.error?.message ?? `the gateway answered ${response.status}` }
     }
     if (typeof body?.secret !== 'string' || typeof body?.baseUrl !== 'string') {
-      return { error: 'the gateway returned an incomplete grant' }
+      return { error: 'the gateway returned an incomplete grant', retryable: true }
     }
     return {
       grant: {
@@ -223,7 +236,7 @@ export async function claimPairing(baseUrl, nonce, fetchImpl = fetch) {
       },
     }
   } catch (error) {
-    if (error?.name === 'TimeoutError') return { error: 'the gateway did not answer within 8 seconds' }
-    return { error: `cannot reach the gateway: ${error instanceof Error ? error.message : String(error)}` }
+    if (error?.name === 'TimeoutError') return { error: 'the gateway did not answer within 8 seconds', retryable: true }
+    return { error: `cannot reach the gateway: ${error instanceof Error ? error.message : String(error)}`, retryable: true }
   }
 }
