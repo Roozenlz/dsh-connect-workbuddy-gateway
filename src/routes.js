@@ -686,7 +686,17 @@ async function dispatchAdmin(req, res, ctx, env) {
         sendJson(res, 400, { error: 'baseUrl must look like http://192.168.31.107:8790' })
         return
       }
-      const result = await requestPairing(baseUrl, body?.deviceName ?? defaultDeviceName())
+      /*
+       * `deviceName` 允许缺省，也允许是空串 —— 那是「用户没填名字」，不是错误。
+       *
+       * **不能用 `??`**：它只在 null/undefined 时兜底，而手动填地址那条路径传的
+       * 是空字符串，`??` 会放过它，于是 '' 一路走到 pairing.request 被拒成
+       * 「deviceName is required」。用户什么都没做错，却看到一个字段名报错。
+       */
+      const deviceName = typeof body?.deviceName === 'string' && body.deviceName.trim() !== ''
+        ? body.deviceName.trim()
+        : defaultDeviceName()
+      const result = await requestPairing(baseUrl, deviceName)
       if (result.error !== undefined) {
         sendJson(res, 400, { error: result.error })
         return

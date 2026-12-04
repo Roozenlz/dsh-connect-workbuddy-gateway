@@ -57,13 +57,17 @@ export function createPairingRegistry({ logger, now = () => Date.now() } = {}) {
   /**
    * 接收方发起配对请求。
    *
-   * @param input `{ deviceName, nonce? }`
+   * `deviceName` **不是必填**：它只是给对方看的「谁在申请」，缺了给个中性占位
+   * 就行，不该让一次配对因为一个显示名而失败。之前这里返回 400，结果手动填地址
+   * 那条路径（不带设备名）直接报 `deviceName is required` —— 用户什么都没做错。
+   *
+   * @param input `{ deviceName?, nonce? }`
    * @returns `{ nonce, expiresAt }` 或 `{ error }`
    */
   function request(input) {
     sweep()
-    const deviceName = typeof input?.deviceName === 'string' ? input.deviceName.trim().slice(0, 64) : ''
-    if (deviceName === '') return { error: 'deviceName is required' }
+    const raw = typeof input?.deviceName === 'string' ? input.deviceName.trim() : ''
+    const deviceName = raw === '' ? 'a device' : raw.slice(0, 64)
 
     if (pending.size >= MAX_PENDING) {
       /* 满了就不收新的：拒绝比静默丢更诚实，接收方知道要等人处理。 */

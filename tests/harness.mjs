@@ -1364,8 +1364,17 @@ console.log('\n== 局域网配对：申请 → 本机批准 → 领取 ==')
   check('超过上限被拒', overflow.error !== undefined, JSON.stringify(overflow))
 
   /* 8) 参数校验。 */
-  check('空设备名被拒', createPairingRegistry({ now: () => clock }).request({ deviceName: '' }).error !== undefined)
-  check('缺设备名被拒', createPairingRegistry({ now: () => clock }).request({}).error !== undefined)
+  /*
+   * 设备名**不是必填**。它只是给对方看的「谁在申请」，缺了给中性占位就行。
+   *
+   * 这里曾经要求必填，结果手动填地址那条路径（不带设备名）报
+   * `deviceName is required` —— 用户只是没填一个显示名，却看到一条字段错误。
+   */
+  const noName = createPairingRegistry({ now: () => clock }).request({ deviceName: '' })
+  check('空设备名不报错', noName.error === undefined, JSON.stringify(noName))
+  check('空设备名有 nonce', typeof noName.nonce === 'string' && noName.nonce.length > 0)
+  const missing = createPairingRegistry({ now: () => clock }).request({})
+  check('缺设备名不报错', missing.error === undefined, JSON.stringify(missing))
 
   /* 9) 拒绝后不能领。 */
   const denied = registry.request({ deviceName: 'nope' })
