@@ -840,8 +840,19 @@ async function dispatchAdmin(req, res, ctx, env) {
         sendJson(res, 400, { error: result.error })
         return
       }
-      /* 记下「正在等哪一个」，领取时不用让用户再输一遍地址。 */
-      env.pendingPairing = { baseUrl, nonce: result.nonce, expiresAt: result.expiresAt }
+      /*
+       * 记下「正在等哪一个」，领取时不用让用户再输一遍地址。
+       *
+       * `targetName` 是**对方**在广播/手填时给出的名字。领取成功后用它给这条
+       * 接入记录命名（「接入自 书房的电脑」），比显示对方的「共享给 xxx」更
+       * 符合接收方的视角。
+       */
+      env.pendingPairing = {
+        baseUrl,
+        nonce: result.nonce,
+        expiresAt: result.expiresAt,
+        targetName: typeof body?.targetName === 'string' ? body.targetName.trim().slice(0, 64) : '',
+      }
       sendJson(res, 200, {
         nonce: result.nonce,
         expiresAt: result.expiresAt,
@@ -907,7 +918,16 @@ async function dispatchAdmin(req, res, ctx, env) {
       peers.push({
         baseUrl: grant.baseUrl,
         secret: grant.secret,
-        label: grant.label,
+        /*
+         * **对接收方来说，标签该说「接入自哪台设备」。**
+         *
+         * `grant.label` 是发送方那边的命名（「共享给 xxx」），从接收方看语义是
+         * 反的 —— 用户看到「共享给 RoozenMacBook」会以为自己是分享方。
+         *
+         * 优先用对方广播里报的名字（申请时已拿到），没有就用地址。地址总是有的，
+         * 所以永远不会出现空标签。
+         */
+        label: describePeerTarget(env.pendingPairing?.targetName, grant.baseUrl),
         addedAt: Date.now(),
         models: grant.models.map((model) => ({
           id: model.id,
@@ -1297,10 +1317,20 @@ async function adminState(ctx, env) {
     ],
     /* client 模式：已接入的网关。上游模式下为空数组。 */
     peers: env.config.mode === 'client' ? readPeers().map(publicPeer) : [],
-    /* 正在等待批准的那一次配对（client 模式）。 */
+    /*
+     * 正在等待批准的那一次配对（client 模式）。
+     *
+     * **必须带 `nonce`**：设置页靠它判断「有没有正在等」并据此启动自动领取的
+     * 轮询。之前只给了 baseUrl 和 expiresAt，前端的 `pendingPairing.nonce` 永远
+     * 是 undefined，轮询压根不会启动 —— 表现为「对方批准了，这边毫无反应」。
+     */
     pendingPairing: env.pendingPairing === undefined
       ? undefined
-      : { baseUrl: env.pendingPairing.baseUrl, expiresAt: env.pendingPairing.expiresAt },
+      : {
+        nonce: env.pendingPairing.nonce,
+        baseUrl: env.pendingPairing.baseUrl,
+        expiresAt: env.pendingPairing.expiresAt,
+      },
     /*
      * 根地址是**网关自己的监听端口**，不是宿主的。端口固定，下游应用配置一次
      * 就不用再改。
@@ -1848,6 +1878,24 @@ function buildLanHints({ mode, registered, peers, models }) {
 }
 
 /**
+ * 给一条接入记录起名，从**接收方视角**描述「我接到了哪台设备」。
+ *
+ * 为什么不直接用发送方给的 `grant.label`：那是发送方的命名（「共享给 xxx」），
+ * 在接收方的列表里语义是反的 —— 用户看到「共享给 RoozenMacBook」会以为自己是
+ * 分享方，而他其实是被分享的那一方。
+ *
+ * @param targetName 对方在广播里报的名字（可能为空）
+ * @param baseUrl 对方的地址
+ */
+function describePeerTarget(targetName, baseUrl) {
+  const name = typeof targetName === 'string' ? targetName.trim() : ''
+  const host = String(baseUrl ?? '').replace(/^https?:\/\//u, '').replace(/\/+$/u, '')
+  if (name !== '' && host !== '') return `接入自 ${name} (${host})`.slice(0, 80)
+  if (host !== '') return `接入自 ${host}`.slice(0, 80)
+  return '局域网接入'
+}
+
+/**
  * 分享生成的 key 用来自动命名。
  *
  * 目标是**在设置页里一眼能分出来**，所以优先用设备名，其次地址。两者都没有时
@@ -2240,6 +2288,15 @@ export function normalizeBaseUrlForTest(value) {
  */
 export function defaultShareLabelForTest(deviceName, address) {
   return defaultShareLabel(deviceName, address)
+}
+
+/**
+ * 测试用入口：接入记录的命名。生产代码不走它。
+ * @param targetName 对方名字
+ * @param baseUrl 对方地址
+ */
+export function describePeerTargetForTest(targetName, baseUrl) {
+  return describePeerTarget(targetName, baseUrl)
 }
 
 export { PREFIX, ADMIN_PREFIX, normalizeConfig }

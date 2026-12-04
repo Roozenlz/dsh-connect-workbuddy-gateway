@@ -1636,12 +1636,19 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const request = async (baseUrl, name) => {
+      /*
+       * 提交申请。
+       *
+       * `targetName` 是**对方**的名字（扫描结果里的），只用于给接入记录起名。
+       * 自己的设备名由后端用 hostname 决定，不走这里 —— 那是给对方批准时看的，
+       * 两者混用会让分享方看到自己的机器名（曾经就是这样出现了「共享给 windows」）。
+       */
+      const request = async (baseUrl, targetName) => {
         setBusy(true)
         setError(undefined)
         setNote(undefined)
         try {
-          await onRequest(baseUrl, name)
+          await onRequest(baseUrl, targetName)
           /*
            * **清掉扫描结果，并且把 `scanned` 一起复位。**
            *
@@ -1725,6 +1732,11 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'wbg-btn wbg-btn-sm',
+              /*
+               * 传**对方**的名字作为 `targetName`（用来给接入记录起名），
+               * `deviceName` 留空让后端用本机 hostname —— 那个才是给对方看的
+               * 「谁在申请」。两者混用会让分享方看到自己的机器名。
+               */
               onClick: () => request(entry.baseUrl, entry.name),
               disabled: busy,
             }, t.peersRequest),
@@ -1990,8 +2002,15 @@ window.__ModuleLoader__.load({
 
       const diagnosePeers = useCallback(async (baseUrl) => adminPost('/peers/diagnose', { baseUrl: baseUrl ?? '' }), [])
 
-      const requestPeer = useCallback(async (baseUrl, deviceName) => {
-        await adminPost('/peers/request', { baseUrl, deviceName })
+      /**
+       * 申请接入。
+       *
+       * `targetName` 是**对方**的名字（扫描结果里那个），只用来给接入记录起名
+       * 「接入自 xxx」。它和 `deviceName`（自己的名字，给对方批准时看）是两回事，
+       * 不能混 —— 混了就会出现「共享给 windows」这种对不上号的标签。
+       */
+      const requestPeer = useCallback(async (baseUrl, targetName) => {
+        await adminPost('/peers/request', { baseUrl, targetName })
         await reload()
       }, [reload])
 

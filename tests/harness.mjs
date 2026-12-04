@@ -1767,6 +1767,50 @@ console.log('\n== 撤销分享后接入方要能同步 ==')
   check('正常返回模型', ok.models?.length === 1 && ok.models[0].id === 'm1', JSON.stringify(ok.models))
 }
 
+console.log('\n== 接入记录的命名要说「接入自哪台」 ==')
+{
+  /*
+   * 用户报的问题：接入方的列表显示「共享给 xxx」，语义反了 —— 那是**发送方**
+   * 的命名，接收方看到会以为自己是分享方。
+   *
+   * 另外曾经出现过「共享给 windows」：接收方把**对方**广播里的名字当成自己的
+   * 设备名上报了，于是发送方看到的是自己的机器名。
+   */
+  const { describePeerTargetForTest } = await import('../src/routes.js')
+  const name = (target, url) => describePeerTargetForTest(target, url)
+
+  const withName = name('书房的电脑', 'http://192.168.31.107:8790')
+  check('用「接入自」措辞', withName.startsWith('接入自'), withName)
+  check('带上对方名字', withName.includes('书房的电脑'), withName)
+  check('带上地址', withName.includes('192.168.31.107:8790'), withName)
+  check('不再说「共享给」', !withName.includes('共享给'), withName)
+
+  /* 没有名字时退到地址，绝不出现空标签。 */
+  const noName = name('', 'http://192.168.31.107:8790')
+  check('无名字只用地址', noName === '接入自 192.168.31.107:8790', noName)
+
+  /* 地址也缺时给一个中性值。 */
+  check('都没有时给中性标签', name('', '') === '局域网接入', name('', ''))
+}
+
+console.log('\n== pendingPairing 必须带 nonce ==')
+{
+  /*
+   * 真实故障：对方批准后，接入方毫无反应。
+   *
+   * 根因是 `/state` 暴露的 `pendingPairing` 只有 baseUrl 和 expiresAt，**没有
+   * nonce**；而前端靠 `pendingPairing.nonce` 判断「有没有在等」并启动自动领取
+   * 的轮询。读不到 nonce，轮询压根不启动。
+   */
+  const state = await adminGet('/state')
+  /* 上游模式下没有 pendingPairing；这里验证「有它时一定带 nonce」这个契约。 */
+  if (state.body.pendingPairing === undefined) {
+    check('当前没有等待中的配对（跳过）', true, 'no pending pairing in this mode')
+  } else {
+    check('pendingPairing 带 nonce', typeof state.body.pendingPairing.nonce === 'string' && state.body.pendingPairing.nonce !== '', JSON.stringify(state.body.pendingPairing))
+  }
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {
