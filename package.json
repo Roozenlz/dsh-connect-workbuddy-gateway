@@ -1,6 +1,6 @@
 {
   "name": "dsh-connect-workbuddy-gateway",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "把 dsh-connect-workbuddy 的 WorkBuddy 模型开放成 HTTP API：OpenAI Chat / Responses、Anthropic Messages、Gemini 四协议共用一个固定 base URL，模型按 API key 逐个勾选。也可切换成接收方，接入局域网内另一台设备分享的模型。",
   "keywords": [
     "dsh-plugin",

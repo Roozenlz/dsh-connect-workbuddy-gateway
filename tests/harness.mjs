@@ -10,7 +10,7 @@
 import { createServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 /* 必须在 import 插件之前设好，配置路径在模块加载时读取 $DSH_HOME。 */
@@ -1255,14 +1255,52 @@ console.log('\n== Origin 策略三档 ==')
   const { originPolicyForTest } = await import('../src/routes.js')
   const askWith = (policy, origin) => originPolicyForTest(origin, { config: { originPolicy: policy, port: 8790 } })
 
+  /**
+   * 本机第一张非回环 IPv4 网卡的地址。
+   *
+   * CI runner 上可能**一张都没有**（只有 lo），那时 `ownHosts()` 里只有 127.0.0.1，
+   * 「本机自己的局域网地址」这个概念不成立 —— 相关断言跳过，而不是假装它存在。
+   */
+  function firstOwnIpv4() {
+    for (const entries of Object.values(networkInterfaces())) {
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const isV4 = entry.family === 'IPv4' || entry.family === 4
+        if (!isV4 || entry.internal === true) continue
+        return entry.address
+      }
+    }
+    return undefined
+  }
+
+  /** 同网段里一个肯定不属于本机的地址（末位加一，避开 .255）。 */
+  function bumpLastOctet(address) {
+    const parts = String(address ?? '').split('.').map(Number)
+    if (parts.length !== 4) return '203.0.113.9'
+    parts[3] = (parts[3] + 1) % 250
+    return parts.join('.')
+  }
+
   /* loopback：只认本机。 */
   check('loopback 放行 127.0.0.1', askWith('loopback', 'http://127.0.0.1:9704') === true)
   check('loopback 放行 localhost', askWith('loopback', 'http://localhost:3000') === true)
   check('loopback 拒局域网', askWith('loopback', 'http://192.168.31.107:9704') === false)
 
   /* self：本机 + 指向本机地址的页面。 */
-  check('self 放行本机局域网 IP 页面', askWith('self', 'http://192.168.31.107:9704') === true, 'own host')
-  check('self 仍拒他人同网段', askWith('self', 'http://192.168.31.99:8080') === false)
+  /*
+   * 用**运行这台机器自己的**地址来测，而不是写死 `192.168.31.107` ——
+   * 那是我开发机上的 IP，CI runner 上不存在，`ownHosts()` 自然不认它。
+   * 测试要断言的是「本机自己的地址被放行」这个性质，不是某个具体 IP。
+   */
+  const ownAddress = firstOwnIpv4()
+  if (ownAddress === undefined) {
+    /* 这台机器只有回环网卡（某些 CI runner）：`self` 与 `loopback` 等价，跳过。 */
+    check('self 无局域网网卡时跳过', true, 'no non-loopback IPv4 here')
+  } else {
+    check('self 放行本机自己的 IP 页面', askWith('self', `http://${ownAddress}:9704`) === true, `own=${ownAddress}`)
+    /* 构造一个确定不属于本机的同网段地址。 */
+    const foreign = `http://${bumpLastOctet(ownAddress)}:8080`
+    check('self 仍拒他人同网段', askWith('self', foreign) === false, foreign)
+  }
   check('self 仍拒公网', askWith('self', 'http://evil.example') === false)
 
   /* lan：本机 + 任意私有网段。 */
