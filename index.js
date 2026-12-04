@@ -209,8 +209,9 @@ export function apply(ctx, config) {
    * 这是「装上插件就能在会话里用那台机器的模型」的落点。只存 peers 是不够的 ——
    * 宿主要先认识那个 provider，模型选择器里才会出现它。
    *
-   * 用的是鸭子类型的 adapter（见 src/lan-adapter.js）：不继承 `LlmAdapter`，
-   * 因为那个类所在的包插件解析不到。注册表只调那几个方法，这样就够了。
+   * `LlmAdapter` 从 `@deepseek-ai/dsh-llm` 取（上游插件同样从那里取符号，DSH 会把
+   * 这些包注入插件的解析路径）。用**动态 import**：静态 import 一旦解析不到，
+   * 整个插件都加载不起来；动态的只让「接入共享模型」这一项失败，并给出原因。
    */
   if (settings.mode === 'client') {
     ctx.effect(() => {
@@ -219,24 +220,36 @@ export function apply(ctx, config) {
         ctx.logger.warn('workbuddy-gateway: no llm service, so shared models cannot be offered')
         return () => {}
       }
+
+      let disposed = false
       let handle
-      try {
+
+      /* 异步就位，所以注册结果只能在这里拿到；卸载前要等到它。 */
+      void import('@deepseek-ai/dsh-llm').then((module) => {
+        if (disposed) return
+        const Adapter = module.LlmAdapter
+        if (typeof Adapter !== 'function') {
+          ctx.logger.warn('workbuddy-gateway: this DSH build does not export LlmAdapter, so shared models cannot be offered')
+          return
+        }
         handle = llm.registerAdapter([LAN_PROVIDER], createLanAdapter({
           getPeers: readPeers,
           logger: ctx.logger,
+          Adapter,
         }))
-      } catch (error) {
+        ctx.logger.info(`workbuddy-gateway: registered provider "${LAN_PROVIDER}" for shared models`)
+      }).catch((error) => {
         /*
-         * 重复注册（例如插件被热重载两次）不该把整个插件搞崩 —— 那只意味着
-         * 这个 provider 已经有人服务了。
+         * 重复注册（插件被热重载两次）只意味着这个 provider 已经有人服务；
+         * 解析不到 `dsh-llm` 则说明宿主太旧。两种都不该把插件搞崩。
          */
         ctx.logger.warn(`workbuddy-gateway: could not register the LAN provider: ${error instanceof Error ? error.message : String(error)}`)
-        return () => {}
-      }
-      ctx.logger.info(`workbuddy-gateway: registered provider "${LAN_PROVIDER}" for shared models`)
+      })
+
       return () => {
+        disposed = true
         try {
-          handle()
+          handle?.()
         } catch {
           /* 已经卸载了 */
         }

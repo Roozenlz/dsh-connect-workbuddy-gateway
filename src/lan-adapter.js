@@ -57,40 +57,34 @@ export function decodeModelId(value) {
 /**
  * 造一个 adapter：把 DSH 的调用转到远端网关。
  *
- * ## 为什么不继承 `LlmAdapter`
+ * ## 为什么必须继承 `LlmAdapter`
  *
- * 宿主约定 `registerAdapter(providers, adapter)` 收一个 `LlmAdapter`，但那是个
- * **带默认实现的抽象类**，而它所在的包（`@deepseek-ai/dsh-llm-pi-ai`）打在
- * `app.asar` 里，插件从 profile 的 node_modules 解析不到 —— 上游插件能 import 是
- * 因为它装在能看见宿主依赖的位置。
+ * 最初这里用鸭子类型（一个带同名方法的普通对象），注册成功、模型也出现在选择器里，
+ * 但一发起对话就报：
  *
- * 所以这里用**鸭子类型**：提供一个同名方法的普通对象。注册表只调这些方法，
- * 不需要真的 `instanceof`。少一层继承，也少一个「安装位置变了就炸」的依赖。
+ * ```
+ * registration.adapter.prepareCall is not a function
+ * ```
+ *
+ * 因为宿主**不只调我实现的那几个方法**。`prepareCall` 是基类提供的（它把
+ * `resolveModel` 与 `stream` 组合成一次带注册快照的调用），普通对象没有它，
+ * 运行时直接崩。基类还提供 `providerRetryPolicy` / `imageRequestPricing` 等默认
+ * 实现，将来宿主新增方法时也会跟着有。
+ *
+ * `LlmAdapter` 从 `@deepseek-ai/dsh-llm` 导入 —— 上游插件同样从这里取符号，
+ * 说明 DSH 运行时会把这些包注入到插件的模块解析路径里。
  *
  * @param options 配置
  * @param options.getPeers 返回当前 peers 的函数（每次现读，接入/断开立刻生效）
  * @param options.logger 日志
+ * @param options.Adapter `LlmAdapter` 基类
  */
-export function createLanAdapter({ getPeers, logger }) {
-  return {
+export function createLanAdapter({ getPeers, logger, Adapter }) {
+  class LanAdapter extends Adapter {
     /** 宿主要显示的 provider 名字。 */
     providerInfo(provider) {
       return { id: provider, name: 'WorkBuddy（局域网接入）' }
-    },
-
-    /** 重试策略交给宿主默认（不返回自定义策略）。 */
-    providerRetryPolicy() {
-      return undefined
-    },
-
-    imageRequestPricing() {
-      return undefined
-    },
-
-    /** 远端投影会把图片丢掉，所以给一个「不接受图片」的兜底尺寸。 */
-    imageRequestTarget(_provider, _model, image) {
-      return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 }
-    },
+    }
 
     /**
      * 列出所有已接入网关的模型。
@@ -110,7 +104,7 @@ export function createLanAdapter({ getPeers, logger }) {
         }
       }
       return out
-    },
+    }
 
     /** 解析一个模型的元信息。上下文窗口必须给数值，否则长对话会被截断。 */
     async resolveModel(provider, model) {
@@ -131,7 +125,7 @@ export function createLanAdapter({ getPeers, logger }) {
           ? {}
           : { reasoning: { efforts: efforts.map((effort) => ({ id: effort, name: effort })) } }),
       }
-    },
+    }
 
     /**
      * 起一条流。
@@ -199,8 +193,10 @@ export function createLanAdapter({ getPeers, logger }) {
        */
       for (const chunk of closeBlocks(state)) yield chunk
       yield { type: 'finish', reason: { kind: 'stop' } }
-    },
+    }
   }
+
+  return new LanAdapter()
 }
 
 /**

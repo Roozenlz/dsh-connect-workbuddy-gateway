@@ -1652,6 +1652,63 @@ console.log('\n== 分享的 key 命名必须能区分设备 ==')
   check('同名字不同地址也不同', label('Mac', '192.168.31.5') !== label('Mac', '192.168.31.6'))
 }
 
+console.log('\n== 接收方 adapter 必须继承 LlmAdapter ==')
+{
+  /*
+   * 真实故障：鸭子类型的普通对象注册成功、模型也出现在选择器里，但一发起对话就报
+   *
+   *   registration.adapter.prepareCall is not a function
+   *
+   * 因为宿主不只调我们实现的那几个方法 —— `prepareCall` 由基类提供，它把
+   * `resolveModel` 与 `stream` 组合成一次带注册快照的调用。基类还提供
+   * `providerRetryPolicy` / `imageRequestPricing` 等默认实现。
+   *
+   * 所以这里断言的是「继承之后基类的方法真的在」，而不是「我实现的那几个在」。
+   */
+  const { createLanAdapter } = await import('../src/lan-adapter.js')
+
+  /* 模拟基类：提供 prepareCall，与真实 LlmAdapter 的形状一致。 */
+  class FakeAdapter {
+    async prepareCall(provider, model) {
+      const resolved = await this.resolveModel(provider, model)
+      return { model: resolved, stream: (options) => this.stream(options) }
+    }
+    providerRetryPolicy() { return undefined }
+    imageRequestPricing() { return undefined }
+    imageRequestTarget(_p, _m, image) { return { width: image?.width ?? 0, height: image?.height ?? 0, maxBytes: image?.bytes ?? 0 } }
+    providerInfo(provider) { return { id: provider, name: provider } }
+    async listModels() { return [] }
+    async resolveModel(provider, model) { return { provider, id: model, name: model } }
+    async *stream() { /* 由子类覆盖 */ }
+  }
+
+  const peers = [{ id: 'p1', baseUrl: 'http://127.0.0.1:1', secret: 's', models: [{ id: 'm1', displayName: 'M1', contextWindow: 1000 }] }]
+  const adapter = createLanAdapter({ getPeers: () => peers, logger: console, Adapter: FakeAdapter })
+
+  check('有 prepareCall（基类提供）', typeof adapter.prepareCall === 'function')
+  check('有 providerRetryPolicy', typeof adapter.providerRetryPolicy === 'function')
+  check('有 imageRequestPricing', typeof adapter.imageRequestPricing === 'function')
+  check('有 imageRequestTarget', typeof adapter.imageRequestTarget === 'function')
+  check('覆盖了 listModels', typeof adapter.listModels === 'function')
+  check('覆盖了 resolveModel', typeof adapter.resolveModel === 'function')
+  check('覆盖了 stream', typeof adapter.stream === 'function')
+  check('是基类的实例', adapter instanceof FakeAdapter)
+
+  /* prepareCall 必须真的能跑通（它会调 resolveModel）。 */
+  const prepared = await adapter.prepareCall('workbuddy-lan', 'p1/m1')
+  check('prepareCall 返回 model', prepared?.model?.id === 'p1/m1', JSON.stringify(prepared?.model?.id))
+  check('prepareCall 返回 stream', typeof prepared?.stream === 'function')
+
+  /* 不传基类时要明确失败，而不是等到会话里报 not a function。 */
+  let threw = false
+  try {
+    createLanAdapter({ getPeers: () => peers, logger: console })
+  } catch {
+    threw = true
+  }
+  check('缺基类时立刻报错', threw)
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {
