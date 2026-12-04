@@ -15,7 +15,7 @@
  */
 
 import { networkInterfaces, hostname } from 'node:os'
-import { startResponder, discoverPeers, DEFAULT_DISCOVERY_PORT } from './discovery.js'
+import { startResponder, discoverPeers, broadcastAddresses, DEFAULT_DISCOVERY_PORT } from './discovery.js'
 import { createPairingRegistry, PAIR_TTL_MS } from './pairing.js'
 import { sendJson, failureOf } from './util.js'
 import { handleChat } from './openai-chat.js'
@@ -616,6 +616,60 @@ async function dispatchAdmin(req, res, ctx, env) {
       })
       return
     }
+    if (method === 'POST' && path === '/peers/diagnose') {
+      /*
+       * 「找不到网关」自助诊断。
+       *
+       * 广播跨不过路由器、跨不过 AP 隔离、跨不过不同网段 —— 这些失败在接收方
+       * 看来都是同一句「没找到」，而原因完全不同，处理方式也不同。所以把能查的
+       * 都查一遍，逐条给出结论。
+       */
+      const port = env.config.discoveryPort ?? DEFAULT_DISCOVERY_PORT
+      const addresses = await lanAddresses()
+      const found = await discoverPeers({ port, timeoutMs: 1500, logger: ctx.logger })
+
+      sendJson(res, 200, {
+        /* 本机看到的自己，用来和对方对比"是不是同一个网段"。 */
+        localAddresses: addresses,
+        broadcastTargets: broadcastAddresses(),
+        discoveryPort: port,
+        found: found.map((entry) => ({
+          host: entry.host,
+          httpPort: entry.httpPort,
+          baseUrl: `http://${entry.host}:${entry.httpPort}`,
+          name: entry.name,
+        })),
+        /*
+         * 逐条结论。`ok` 为 false 的项就是需要处理的那一项 —— 不给一堆数据让人
+         * 自己判断。
+         */
+        checks: [
+          {
+            id: 'broadcast-possible',
+            ok: addresses.length > 0,
+            label: '本机有局域网地址',
+            detail: addresses.length > 0
+              ? `本机在 ${addresses.join(', ')}`
+              : '本机没有局域网地址，UDP 广播发不出去',
+          },
+          {
+            id: 'found-any',
+            ok: found.length > 0,
+            label: '扫描到了网关',
+            detail: found.length > 0
+              ? `找到 ${found.length} 个`
+              : '一个都没找到。常见原因：对方没开「局域网访问」、两台机器不在同一网段、路由器做了 AP 隔离、或对方防火墙拦了 UDP',
+          },
+        ],
+        hints: [
+          '两台机器必须在同一个二层网络（同一个路由器的同一网段，例如都是 192.168.31.x）',
+          '很多路由器/访客 WiFi 默认开启「AP 隔离」，它会拦掉设备之间的广播 —— 换成主网络再试',
+          'Windows 首次开启局域网访问可能需要在防火墙里放行 UDP 8791 与 TCP 8790',
+          '也可以用「手动输入地址」直接连：在接收方填 http://<对方IP>:8790',
+        ],
+      })
+      return
+    }
     if (method === 'POST' && path === '/peers/request') {
       /* 向选中的网关申请配对。只拿 nonce，不拿凭据。 */
       if (env.config.mode !== 'client') {
@@ -623,13 +677,22 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
       const body = await readJsonBody(req)
-      const result = await requestPairing(body?.baseUrl, body?.deviceName ?? defaultDeviceName())
+      /*
+       * 支持**手动填地址**：广播被路由器拦掉时（AP 隔离、跨网段），这是唯一
+       * 还能用的路径。规整掉用户可能多敲的斜杠与空格。
+       */
+      const baseUrl = normalizeBaseUrl(body?.baseUrl)
+      if (baseUrl === undefined) {
+        sendJson(res, 400, { error: 'baseUrl must look like http://192.168.31.107:8790' })
+        return
+      }
+      const result = await requestPairing(baseUrl, body?.deviceName ?? defaultDeviceName())
       if (result.error !== undefined) {
         sendJson(res, 400, { error: result.error })
         return
       }
       /* 记下「正在等哪一个」，领取时不用让用户再输一遍地址。 */
-      env.pendingPairing = { baseUrl: String(body?.baseUrl ?? '').replace(/\/+$/u, ''), nonce: result.nonce, expiresAt: result.expiresAt }
+      env.pendingPairing = { baseUrl, nonce: result.nonce, expiresAt: result.expiresAt }
       sendJson(res, 200, {
         nonce: result.nonce,
         expiresAt: result.expiresAt,
@@ -1319,6 +1382,33 @@ function isPrivateHost(host) {
  * 用户的清单清空。
  */
 /**
+ * 规整用户手填的网关地址。
+ *
+ * 允许省略协议（`192.168.31.107:8790` → 补 `http://`），因为用户从设置页抄的是
+ * 一串 `IP:端口`。拒绝其他协议与空值 —— 这个地址会被拼成请求发出去，不能是
+ * `file://` 或别的什么。
+ *
+ * @param value 用户输入
+ * @returns 规整后的地址，或 undefined
+ */
+function normalizeBaseUrl(value) {
+  let raw = typeof value === 'string' ? value.trim() : ''
+  if (raw === '') return undefined
+  /* 省略协议时补上（用户多半只填 IP:端口）。 */
+  if (!/^[a-z][a-z0-9+.-]*:\/\//iu.test(raw)) raw = `http://${raw}`
+  let parsed
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+  if (parsed.hostname === '') return undefined
+  /* 只保留 origin：路径对网关没有意义，带着反而会拼出错误的请求地址。 */
+  return `${parsed.protocol}//${parsed.host}`
+}
+
+/**
  * 一条 peer 的对外投影。
  *
  * `secret` 打码，与 keys 的做法一致：设置页只需要知道「有凭据」，要明文得走
@@ -1674,6 +1764,14 @@ function describeSelection(selection) {
 export function originPolicyForTest(origin, env) {
   if (loopbackOriginHost(origin)) return true
   return matchesOriginPolicy(origin, env)
+}
+
+/**
+ * 测试用入口：手填地址的规整。生产代码不走它。
+ * @param value 用户输入
+ */
+export function normalizeBaseUrlForTest(value) {
+  return normalizeBaseUrl(value)
 }
 
 export { PREFIX, ADMIN_PREFIX, normalizeConfig }

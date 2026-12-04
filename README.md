@@ -558,7 +558,7 @@ hy4flash-free@#9       ← 昵称含中文/emoji，退化成序号
 node tests/harness.mjs
 ```
 
-覆盖 279 项：首次建 key 与惰性补选、鉴权、模型勾选与清单投影、重名后缀（区域 / 昵称 /
+覆盖 291 项：首次建 key 与惰性补选、鉴权、模型勾选与清单投影、重名后缀（区域 / 昵称 /
 非 ASCII 序号）、跨区同名、按名字路由、推理档透传、**固定监听端口与占用提示**、**局域网分享与接入**、**两种角色模式**、
 并行工具调用按 index 分组、
 Responses 流的规范校验（`sequence_number`、part 一致性、terminal 的 output 顺序）、

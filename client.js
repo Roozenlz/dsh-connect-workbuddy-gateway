@@ -152,6 +152,13 @@ window.__ModuleLoader__.load({
         peersEmptyHint: '点「查找网关」开始。',
         peersModels: '个模型',
         peersLocalOnly: '接入后，这些模型会出现在本插件的模型来源里。',
+        peersManual: '手动输入地址',
+        peersManualHint: '广播被路由器拦住时（AP 隔离、跨网段），直接填对方的地址。',
+        peersManualPlaceholder: '192.168.31.107:8790',
+        peersDiagnose: '为什么找不到',
+        peersDiagnosing: '检查中…',
+        peersChecks: '检查结果',
+        localAddresses: '本机地址',
         selected: '已选',
         noneSelected: '还没有勾选任何模型，这把 key 暂时不能用。',
         willExpose: '客户端会看到',
@@ -303,6 +310,13 @@ window.__ModuleLoader__.load({
         peersEmptyHint: 'Press "Find gateways" to start.',
         peersModels: 'models',
         peersLocalOnly: 'Once connected, those models become a model source for this plugin.',
+        peersManual: 'Enter an address',
+        peersManualHint: 'When a router blocks broadcast (AP isolation, different subnet), type the other machine\'s address.',
+        peersManualPlaceholder: '192.168.31.107:8790',
+        peersDiagnose: 'Why was nothing found',
+        peersDiagnosing: 'Checking...',
+        peersChecks: 'Checks',
+        localAddresses: 'This machine',
         selected: 'selected',
         noneSelected: 'No models ticked yet, so this key cannot be used.',
         willExpose: 'The client will see',
@@ -1449,7 +1463,7 @@ window.__ModuleLoader__.load({
      * 这里**没有**任何对外分享的控件 —— client 模式下本机不监听、不发现、不接受
      * 配对请求，那些配置项连同界面一起消失（见 src/routes.js 的 upstreamMode）。
      */
-    function PeersCard({ state, t, onScan, onRequest, onClaim, onRemove, onRefresh }) {
+    function PeersCard({ state, t, onScan, onRequest, onClaim, onRemove, onRefresh, onDiagnose }) {
       const peers = Array.isArray(state?.peers) ? state.peers : []
       const pending = state?.pendingPairing
 
@@ -1459,6 +1473,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const [note, setNote] = useState(undefined)
       const [scanned, setScanned] = useState(false)
+      const [manual, setManual] = useState('')
+      const [diag, setDiag] = useState(undefined)
 
       const scan = async () => {
         setScanning(true)
@@ -1468,6 +1484,18 @@ window.__ModuleLoader__.load({
           const result = await onScan()
           setFound(Array.isArray(result) ? result : [])
           setScanned(true)
+        } catch (caught) {
+          setError(String(caught.message ?? caught))
+        } finally {
+          setScanning(false)
+        }
+      }
+
+      const diagnose = async () => {
+        setScanning(true)
+        setError(undefined)
+        try {
+          setDiag(await onDiagnose())
         } catch (caught) {
           setError(String(caught.message ?? caught))
         } finally {
@@ -1548,8 +1576,59 @@ window.__ModuleLoader__.load({
         ),
 
         scanned && found.length === 0 && pending === undefined
-          ? h('p', { className: 'wbg-warn' }, t.peersNone)
+          ? h('div', { className: 'wbg-alert wbg-alert-warn' },
+            h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
+            h('div', { className: 'wbg-alert-body' },
+              h('div', null, t.peersNone),
+              h('button', {
+                type: 'button',
+                className: 'wbg-btn wbg-btn-sm',
+                onClick: diagnose,
+                disabled: scanning,
+                style: { marginTop: 6 },
+              }, scanning ? t.peersDiagnosing : t.peersDiagnose),
+            ))
           : null,
+
+        /* 诊断结果：逐条结论，只把需要处理的那一项标出来。 */
+        diag === undefined ? null : h('div', { className: 'wbg-field' },
+          h('span', null, t.peersChecks),
+          (diag.checks ?? []).map((item) => h('div', {
+            key: item.id,
+            className: 'wbg-row',
+            style: { padding: '4px 0', alignItems: 'flex-start' },
+          },
+            h('span', { className: item.ok ? 'wbg-badge wbg-badge-ok' : 'wbg-badge wbg-badge-warn' },
+              item.ok ? '✓' : '!'),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+              h('span', null, item.label),
+              h('span', { className: 'wbg-caption' }, item.detail)),
+          )),
+          h('p', { className: 'wbg-caption', style: { marginTop: 6 } }, `${t.localAddresses}: ${(diag.localAddresses ?? []).join(', ') || '—'}`),
+          (diag.hints ?? []).length === 0 ? null : h('div', { style: { marginTop: 6 } },
+            (diag.hints ?? []).map((hint, index) => h('p', { key: `hint-${index}`, className: 'wbg-caption' }, `· ${hint}`))),
+        ),
+
+        /* 手动填地址：广播被拦时唯一的出路。 */
+        h('div', { className: 'wbg-field', style: { marginTop: 10 } },
+          h('span', null, t.peersManual),
+          h('div', { className: 'wbg-row' },
+            h('input', {
+              className: 'wbg-input wbg-grow',
+              value: manual,
+              placeholder: t.peersManualPlaceholder,
+              'aria-label': t.peersManual,
+              onChange: (event) => setManual(event.target.value),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'wbg-btn',
+              onClick: () => request(manual, ''),
+              disabled: busy || manual.trim() === '',
+            }, t.peersRequest),
+          ),
+          h('p', { className: 'wbg-caption' }, t.peersManualHint),
+        ),
 
         /* 已接入的网关。 */
         peers.length === 0
@@ -1734,6 +1813,8 @@ window.__ModuleLoader__.load({
         return body?.peers ?? []
       }, [])
 
+      const diagnosePeers = useCallback(async () => adminPost('/peers/diagnose', {}), [])
+
       const requestPeer = useCallback(async (baseUrl, deviceName) => {
         await adminPost('/peers/request', { baseUrl, deviceName })
         await reload()
@@ -1797,7 +1878,23 @@ window.__ModuleLoader__.load({
           h('p', { className: 'wbg-sub' }, t.subtitle),
         ),
 
-        h('div', { className: 'wbg-card' },
+        /*
+         * **模式选择永远第一。**
+         *
+         * 它决定下面显示哪一整套配置，所以必须排在所有内容之前 —— 用户要先是
+         * 发送方还是接收方，才知道接下来该看什么。之前它排在接口地址和 API key
+         * 之后，选了「接入其他设备」却发现上面还挂着一堆上游才有的东西。
+         */
+        h(ModeCard, { state, t, onSwitch: switchMode }),
+
+        /*
+         * ↓ 以下**只有上游模式**才有。
+         *
+         * 这几块在之前被漏在模式判断之外：接口地址、账号可用性、API key 列表、
+         * curl 示例全部照旧显示，等于接收方看到一套自己用不上的配置。它们的共同
+         * 点都是「我作为发送方怎么对外提供服务」，接收方一件也用不到。
+         */
+        isClient ? null : h('div', { className: 'wbg-card' },
           h('div', { className: 'wbg-row' },
             h('strong', { className: 'wbg-sec-title' }, t.endpoints),
             h('span', { className: 'wbg-spacer' }),
@@ -1814,7 +1911,7 @@ window.__ModuleLoader__.load({
          * 这里把「移除了几个、为什么、状态有多新」直接说出来 —— 否则用户只会
          * 发现某个账号凭空消失。
          */
-        (state.unavailableAccounts?.length ?? 0) === 0 ? null : h('div', { className: 'wbg-alert wbg-alert-warn' },
+        isClient || (state.unavailableAccounts?.length ?? 0) === 0 ? null : h('div', { className: 'wbg-alert wbg-alert-warn' },
           h('span', { className: 'wbg-alert-icon', 'aria-hidden': true }, '!'),
           h('div', { className: 'wbg-alert-body' },
             h('div', null, `${state.unavailableAccounts.length} ${t.unavailable}`),
@@ -1832,7 +1929,8 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        h('div', { className: 'wbg-row' },
+        /* API key 列表：只有发送方需要「发出去的凭据」。 */
+        isClient ? null : h('div', { className: 'wbg-row' },
           h('strong', { className: 'wbg-sec-title' }, t.keys),
           h('span', { className: 'wbg-spacer' }),
           h('button', { type: 'button', className: 'wbg-btn wbg-btn-primary', onClick: addKey, disabled: busy }, t.addKey),
@@ -1843,7 +1941,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wbg-alert-body' },
             h('strong', null, `${t.errorTitle}: `), error)),
 
-        h('div', { className: 'wbg-list' },
+        isClient ? null : h('div', { className: 'wbg-list' },
           state.keys.length === 0
             ? h('div', { className: 'wbg-card wbg-card-soft' }, h('p', { className: 'wbg-hint' }, t.noKeys))
             : state.keys.map((entry) => h(KeyCard, {
@@ -1858,16 +1956,12 @@ window.__ModuleLoader__.load({
             })),
         ),
 
-        h('div', { className: 'wbg-card wbg-card-soft' },
+        /* curl 示例：教人怎么**调用我**的网关，接收方用不到。 */
+        isClient ? null : h('div', { className: 'wbg-card wbg-card-soft' },
           h('strong', { className: 'wbg-sec-title' }, t.guide),
           h('p', { className: 'wbg-hint' }, t.guideHint),
           h('pre', { className: 'wbg-code wbg-mono' }, curlExample),
         ),
-
-        /*
-         * 模式选择始终在最上面：不知道自己是哪种角色，下面的配置项就无从填起。
-         */
-        h(ModeCard, { state, t, onSwitch: switchMode }),
 
         /*
          * **两套配置按模式整块切换，不混排。**
@@ -1886,6 +1980,7 @@ window.__ModuleLoader__.load({
             onClaim: claimPeer,
             onRemove: removePeer,
             onRefresh: refreshPeer,
+            onDiagnose: diagnosePeers,
           })
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
             h(PortCard, { state, t, onSave: savePort }),

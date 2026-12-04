@@ -1454,6 +1454,29 @@ console.log('\n== client 模式的凭据管理 ==')
   check('去掉尾部斜杠', trailing[0]?.baseUrl === 'http://192.168.31.107:8790', trailing[0]?.baseUrl)
 }
 
+console.log('\n== 手填网关地址的规整 ==')
+{
+  /*
+   * 广播被路由器拦掉时（AP 隔离、跨网段），手动填地址是唯一出路。
+   * 用户从设置页抄过来的是 `IP:端口`，不带协议，所以必须补全；
+   * 但这个值会被拼成请求发出去，不能接受非 http(s) 协议。
+   */
+  const { normalizeBaseUrlForTest } = await import('../src/routes.js')
+  const norm = (value) => normalizeBaseUrlForTest(value)
+
+  check('补全省略的协议', norm('192.168.31.107:8790') === 'http://192.168.31.107:8790', String(norm('192.168.31.107:8790')))
+  check('保留 http', norm('http://192.168.31.107:8790') === 'http://192.168.31.107:8790')
+  check('保留 https', norm('https://gw.example:443') === 'https://gw.example')
+  check('去尾部斜杠', norm('http://192.168.31.107:8790/') === 'http://192.168.31.107:8790')
+  check('去路径', norm('http://192.168.31.107:8790/v1/models') === 'http://192.168.31.107:8790', String(norm('http://192.168.31.107:8790/v1/models')))
+  check('去首尾空白', norm('  192.168.31.107:8790  ') === 'http://192.168.31.107:8790')
+
+  /* 危险/无用输入必须拒绝。 */
+  for (const bad of ['', '   ', 'file:///etc/passwd', 'javascript:alert(1)', 'ftp://x', 'not a url']) {
+    check(`拒绝 ${JSON.stringify(bad)}`, norm(bad) === undefined, String(norm(bad)))
+  }
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {
