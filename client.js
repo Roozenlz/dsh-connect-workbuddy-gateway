@@ -124,6 +124,9 @@ window.__ModuleLoader__.load({
         pairingShareName: '本机名称',
         pairingShareNameHint: '对方在列表里会看到这个名字，留空则只显示 IP。',
         pairingSaveName: '保存名称',
+        pairingRefresh: '刷新',
+        pairingRefreshing: '刷新中…',
+        pairingAutoHint: '页面每 10 秒自动检查一次',
         /* 已分享的凭据 */
         shares: '已分享出去的凭据',
         sharesEmpty: '还没有分享给任何设备',
@@ -295,6 +298,9 @@ window.__ModuleLoader__.load({
         pairingShareName: 'Machine name',
         pairingShareNameHint: 'Other devices see this in their list; leave empty to show only the IP.',
         pairingSaveName: 'Save name',
+        pairingRefresh: 'Refresh',
+        pairingRefreshing: 'Refreshing...',
+        pairingAutoHint: 'Checked automatically every 10 s',
         /* Issued credentials */
         shares: 'Shared credentials',
         sharesEmpty: 'Nothing has been shared yet',
@@ -1246,10 +1252,27 @@ window.__ModuleLoader__.load({
      * 这一屏是「谁可以拿走我的模型额度」的唯一决策点，所以它把三件事摆明：
      * 谁在申请、要分享哪些模型、会新建一把专用 key。
      */
-    function PairingCard({ state, t, onApprove, onDeny, onSaveShareName, onRevoke }) {
+    function PairingCard({ state, t, onApprove, onDeny, onSaveShareName, onRevoke, onRefresh }) {
       const pairing = state?.pairing ?? {}
       const pending = Array.isArray(pairing.pending) ? pairing.pending : []
       const shares = Array.isArray(state?.shares) ? state.shares : []
+      const [refreshing, setRefreshing] = useState(false)
+
+      /*
+       * 手动刷新待批准列表。
+       *
+       * 之前只能靠「切到别的界面再切回来」—— 因为整页只在挂载时读一次（后来
+       * 加了定时刷新，但最长要等 30 秒）。对方点了申请，这边却看不到，很容易
+       * 以为申请没发出去。
+       */
+      const refresh = async () => {
+        setRefreshing(true)
+        try {
+          await onRefresh()
+        } finally {
+          setRefreshing(false)
+        }
+      }
       const keys = Array.isArray(state?.keys) ? state.keys : []
 
       /* 正在批准哪一个（展开模型勾选）。 */
@@ -1327,6 +1350,14 @@ window.__ModuleLoader__.load({
             : h('span', { className: 'wbg-badge' }, t.pairingOff),
           h('span', { className: 'wbg-spacer' }),
           h('span', { className: 'wbg-caption' }, `${t.pairingDiscovery} udp:${pairing.discoveryPort ?? 8791}`),
+          /* 待批准列表的手动刷新：对方刚发申请时不必等自动轮询。 */
+          h('button', {
+            type: 'button',
+            className: 'wbg-btn wbg-btn-sm',
+            onClick: refresh,
+            disabled: refreshing,
+            style: { marginLeft: 8 },
+          }, refreshing ? t.pairingRefreshing : t.pairingRefresh),
         ),
         h('p', { className: 'wbg-hint' }, t.pairingHint),
 
@@ -1611,7 +1642,19 @@ window.__ModuleLoader__.load({
         setNote(undefined)
         try {
           await onRequest(baseUrl, name)
+          /*
+           * **清掉扫描结果，并且把 `scanned` 一起复位。**
+           *
+           * 只清 `found` 不够：`scanned` 还是 true 时，「没找到」那段提示的条件
+           * （`scanned && found.length === 0 && pending === undefined`）会短暂成立
+           * —— 申请成功后、`pending` 从服务器刷新回来之前，界面会闪一下
+           * 「没找到网关」。用户刚成功申请，看到这句话只会以为失败了。
+           *
+           * 复位 `scanned` 后，那段提示只有「真的扫过一次且确实为空」才出现。
+           */
           setFound([])
+          setScanned(false)
+          setDiag(undefined)
           setNote(`${t.peersWaitingHint}`)
         } catch (caught) {
           setError(String(caught.message ?? caught))
@@ -1814,16 +1857,24 @@ window.__ModuleLoader__.load({
        * 该回到可勾选列表。只在挂载时读一次的话，用户开着设置页也要手动刷新才看
        * 得到它回来 —— 而「恢复后自动同步」正是用户的明确要求。
        *
-       * 30 秒是刻意选的：比上游自己的轮询（默认 5 分钟）密，用户几乎立刻能看到
-       * 变化；又不会密到让一个只在看设置页的人持续产生请求（这个接口只读本地
-       * 文件，不打上游）。
+       * 两个间隔：
+       *
+       *   - 10 秒 —— 有待批准的配对请求时。对方点了「申请接入」就在等，30 秒
+       *     才出现会让人以为申请没发出去。
+       *   - 30 秒 —— 平时。这个接口只读本地文件，不打上游，但没必要更密。
+       *
+       * 另有手动「刷新」按钮兜底，不必干等。
        */
-      const REFRESH_MS = 30000
+      const IDLE_REFRESH_MS = 30000
+      const PENDING_REFRESH_MS = 10000
+      const hasPending = (state?.pairing?.pending?.length ?? 0) > 0
+
       useEffect(() => {
         void reload()
-        const timer = setInterval(() => { void reload() }, REFRESH_MS)
+        const every = hasPending ? PENDING_REFRESH_MS : IDLE_REFRESH_MS
+        const timer = setInterval(() => { void reload() }, every)
         return () => clearInterval(timer)
-      }, [reload])
+      }, [reload, hasPending])
 
       const addKey = useCallback(async () => {
         setBusy(true)
@@ -2128,6 +2179,7 @@ window.__ModuleLoader__.load({
               onDeny: denyPairing,
               onSaveShareName: saveShareName,
               onRevoke: revokeShare,
+              onRefresh: reload,
             }),
             h(OriginCard, { state, t, onSave: saveOriginPolicy }),
           ),
