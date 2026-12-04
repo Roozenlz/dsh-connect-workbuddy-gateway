@@ -16,10 +16,25 @@
 import { buildCatalog, lookupModel } from './catalog.js'
 
 /** provider 路由 → 区域。 */
+/**
+ * provider 路由 → 区域。
+ *
+ * **只认 dsh-connect-workbuddy 自己注册的那两个路由**，不做前缀匹配。
+ *
+ * 早期这里是 `provider.startsWith('workbuddy')`，结果把 `workbuddy-remote`
+ * （另一个插件的路由，模型 id 形如 `cn:deepseek-v4.1-flash`）也当成了本插件的
+ * cn 通道 —— 模型清单里因此混进六条带 `cn:` 前缀的假条目，和真正的
+ * `deepseek-v4.1-flash` 并列，用户在勾选界面无法分辨。
+ *
+ * 判据应该是「这个 provider 是不是上游插件注册的」，而不是「名字像不像」。
+ *
+ * @param provider provider id
+ * @returns `cn` | `global` | undefined
+ */
 export function regionOfProvider(provider) {
   if (typeof provider !== 'string') return undefined
-  if (provider === 'workbuddy-global' || provider.startsWith('workbuddy-global')) return 'global'
-  if (provider === 'workbuddy' || provider.startsWith('workbuddy')) return 'cn'
+  if (provider === 'workbuddy-global') return 'global'
+  if (provider === 'workbuddy') return 'cn'
   return undefined
 }
 

@@ -19,7 +19,7 @@ import { handleChat } from './openai-chat.js'
 import { handleResponses } from './openai-responses.js'
 import { handleMessages } from './anthropic.js'
 import { handleGenerate, parseGeminiPath, geminiCatalog } from './gemini.js'
-import { collectModels, directModelsByRegion, openAiCatalog, anthropicCatalog, catalogForSettings } from './models.js'
+import { collectModels, directModelsByRegion, openAiCatalog, anthropicCatalog, catalogForSettings, liveModelKeys, pruneSelections } from './models.js'
 import {
   readConfig,
   writeConfig,
@@ -155,13 +155,16 @@ async function dispatchApi(req, res, ctx, env) {
     }
     if (method === 'GET' && route === '/models') {
       /*
-       * 只返回这把 key 勾选的模型 —— 用户的勾选就是唯一的事实来源。
-       * 重名项的名字已经带上账号后缀（见 src/catalog.js）。
-       *
        * 先补一次选：客户端常常比设置页更早被打开，那时默认 key 还没勾过任何
        * 模型，列表会是空的 —— 对用户来说就是「网关没起来」。
        */
       await env.ensureSeeded?.()
+      /*
+       * **再刷一次上游目录。** 客户端不一定打开过设置页，而清单必须反映上游此刻
+       * 提供的模型 —— 否则上游下架/取消勾选的模型会一直留在这把 key 的清单里。
+       * 刷新失败时 `liveModels` 保持上一次的值，不会把清单清空。
+       */
+      await refreshLiveModels(env)
       const fresh = authenticate(req.headers, url) ?? keyEntry
       const catalog = keyCatalog(fresh, env)
       sendJson(res, 200, wantsAnthropicShape ? anthropicCatalog(catalog) : openAiCatalog(catalog))
@@ -230,6 +233,11 @@ async function dispatchAdmin(req, res, ctx, env) {
     if (method === 'GET' && path === '/state') {
       /* 设置页打开是最可靠的「provider 肯定就绪」时机：顺手补选。 */
       await env.ensureSeeded?.()
+      /*
+       * 刷新目录并把失效的勾选清掉 —— 设置页读的是落盘配置，只忽略不清理的话，
+       * 画面上仍会列出上游已经没有的模型。
+       */
+      if (await refreshLiveModels(env)) pruneStoredSelections(env)
       sendJson(res, 200, await adminState(ctx, env))
       return
     }
@@ -656,8 +664,64 @@ function isLoopbackAddress(value) {
 /* ── 杂项 ─────────────────────────────────────────────────────────────── */
 
 /** 某个 key 的模型清单（勾选 → 客户端看到的模型）。 */
+/**
+ * 刷新 `env.liveModels`（上游此刻提供的模型键集合）。
+ *
+ * 失败时**不动**上一次的值：一次上游不可达不等于「上游没有模型」，把它当成后者
+ * 会让所有 key 的清单瞬间变空，比显示一份稍旧的清单糟得多。
+ *
+ * @param env 插件环境
+ * @returns 刷新成功时返回 `true`
+ */
+async function refreshLiveModels(env) {
+  try {
+    const entries = await collectModels(env)
+    const pool = entries.length > 0 ? entries : await directModelsByRegion(env)
+    if (pool.length === 0) return false
+    env.liveModels = liveModelKeys(pool)
+    return true
+  } catch {
+    /* 保持上一次的值 */
+    return false
+  }
+}
+
+/**
+ * 把各 key 上「上游已经没有」的勾选从配置里清掉。
+ *
+ * 光在投影时忽略不够：设置页读的是落盘配置，脏条目会一直显示在勾选界面里，
+ * 用户以为它还生效。这里在确认目录已刷新之后才动手，并且只写回真正变了的情况
+ * —— 否则每次读 state 都会重写一次文件。
+ *
+ * @param env 插件环境
+ */
+function pruneStoredSelections(env) {
+  const live = env.liveModels
+  if (live === undefined) return
+  const config = readConfig()
+  let changed = false
+  for (const entry of config.keys) {
+    const { kept, dropped } = pruneSelections(entry.selections ?? [], live)
+    if (dropped.length === 0) continue
+    entry.selections = kept
+    changed = true
+  }
+  if (changed) writeConfig(config)
+}
+
+/**
+ * 某把 key 对外提供的模型清单。
+ *
+ * `env.liveModels` 是上一次读到的上游目录（`region\0modelId` 集合）。有它时先把
+ * 勾选收窄到「上游仍然提供」的那些——上游取消勾选/下架之后，本插件不该继续对外
+ * 宣称提供那个模型。没有它（还没读过目录）时按原样投影，不能因为一次读失败就把
+ * 用户的清单清空。
+ */
 function keyCatalog(keyEntry, env) {
-  return buildCatalog(keyEntry.selections ?? [], publicAccounts(env))
+  const selections = keyEntry.selections ?? []
+  const live = env.liveModels
+  const usable = live === undefined ? selections : pruneSelections(selections, live).kept
+  return buildCatalog(usable, publicAccounts(env))
 }
 
 /** 本机账号表（不含 token），供清单解析与设置页共用。 */

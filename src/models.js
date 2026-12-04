@@ -65,6 +65,15 @@ export async function directModelsByRegion(env) {
 export async function catalogForSettings(env, accounts, usableAccounts) {
   const entries = await collectModels(env)
   const pool = entries.length > 0 ? entries : await directModelsByRegion(env)
+
+  /*
+   * 把这份目录记到 env 上，供 {@link keyCatalog} 判断「落盘的勾选是否还有效」。
+   *
+   * 只在目录**非空**时记：一次读失败（上游暂时不可达）不该被当成「上游没有任何
+   * 模型」，否则下一次请求会把用户的清单整个清空。
+   */
+  if (pool.length > 0) env.liveModels = liveModelKeys(pool)
+
   const usableIds = usableAccounts === undefined
     ? undefined
     : new Set(usableAccounts.map((account) => account.id))
@@ -95,7 +104,52 @@ export async function catalogForSettings(env, accounts, usableAccounts) {
   return out
 }
 
-/** 推理档列表：adapter 报了就用它的，否则给一组保守的常用档位。 */
+/**
+ * 上游此刻真正提供的模型键集合：`region \0 modelId`。
+ *
+ * 用来判断一条落盘的勾选是否**仍然指向一个存在的模型**。
+ *
+ * @param pool {@link collectModels} 或 {@link directModelsByRegion} 的结果
+ */
+export function liveModelKeys(pool) {
+  const keys = new Set()
+  for (const entry of Array.isArray(pool) ? pool : []) {
+    keys.add(`${entry.region ?? ''}\u0000${entry.id}`)
+  }
+  return keys
+}
+
+/**
+ * 把勾选清单收窄到「上游此刻仍然提供」的模型。
+ *
+ * ## 为什么必须收窄
+ *
+ * 勾选是**落盘**的，而上游的模型目录是**活的**：用户可能在上游卡片里取消勾选某个
+ * 模型，或者在那边换了套餐、模型下架、区域关掉。那些勾选会一直留在 keys.json 里，
+ * 于是网关继续对外宣称提供这些模型 —— 客户端能选到，一调就失败。
+ *
+ * 用户报的就是这个现象：「勾选项没有和上游插件的选中模型同步」。
+ *
+ * ## 为什么按 (region, modelId) 而不是按名字
+ *
+ * 客户端看到的名字带账号后缀（`x@pony`），那是由勾选**推导**出来的；判存活要看
+ * 上游真实 id 与区域，两者不能混。
+ *
+ * @param selections key 的勾选
+ * @param live {@link liveModelKeys} 的结果
+ * @returns `{ kept, dropped }`，`dropped` 供设置页提示用户
+ */
+export function pruneSelections(selections, live) {
+  const kept = []
+  const dropped = []
+  for (const selection of Array.isArray(selections) ? selections : []) {
+    const region = selection.region ?? ''
+    const key = `${region}\u0000${selection.modelId}`
+    if (live.has(key)) kept.push(selection)
+    else dropped.push(selection)
+  }
+  return { kept, dropped }
+}
 export function effortsOf(reasoning) {
   const declared = Array.isArray(reasoning?.efforts)
     ? reasoning.efforts.map((effort) => (typeof effort === 'string' ? effort : effort?.id)).filter((id) => typeof id === 'string' && id !== '')

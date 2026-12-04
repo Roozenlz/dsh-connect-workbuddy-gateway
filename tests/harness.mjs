@@ -46,9 +46,17 @@ const lastCall = { options: undefined }
 let nextChunks = PLAIN
 let failNext
 
+/*
+ * 两个区域的模型目录。
+ *
+ * `glm-5.3` 刻意在两个区都出现 —— 真实的 WorkBuddy 就有这种跨区同名的模型
+ * （`deepseek-v4.1-flash` 国内国际都有），而「同名必须分开」那组测试正是要
+ * 覆盖这种情况。目录里没有的模型会被当作用户已在上游取消勾选而剪掉（见
+ * pruneSelections），所以测试要用的模型必须真的在这里。
+ */
 const CATALOG = {
   workbuddy: [{ id: 'glm-5.3', name: 'GLM-5.3' }, { id: 'space-bunny', name: 'Space Bunny' }],
-  'workbuddy-global': [{ id: 'hy4-preview', name: 'HY4 Preview' }, { id: 'kimi-k3', name: 'Kimi K3' }],
+  'workbuddy-global': [{ id: 'hy4-preview', name: 'HY4 Preview' }, { id: 'kimi-k3', name: 'Kimi K3' }, { id: 'glm-5.3', name: 'GLM-5.3' }],
 }
 
 const llm = {
@@ -323,11 +331,24 @@ console.log('\n== 根路径与旧前缀都能用 ==')
   /* 根路径：客户端默认形状。 */
   const rootModels = await fetch(`${GATEWAY}/v1/models`, { headers: { Authorization: `Bearer ${firstKey}` } })
   check('根 /v1/models', rootModels.status === 200, String(rootModels.status))
+  /*
+   * 从**清单里取**一个模型名来请求，而不是写死 `glm-5.3`。
+   *
+   * `glm-5.3` 在两个区都有时，对外名字会变成 `glm-5.3@cn` / `glm-5.3@intl`
+   * （重名必须分开，见 src/catalog.js），写死的裸名反而查不到。
+   */
+  const rootCatalog = await rootModels.json()
+  const rootModelId = rootCatalog.data[0]?.id
   const rootChat = await fetch(`${GATEWAY}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${firstKey}` },
-    body: JSON.stringify({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }] }),
+    body: JSON.stringify({ model: rootModelId, messages: [{ role: 'user', content: 'hi' }] }),
   })
+  if (rootChat.status !== 200) {
+    /* 失败时把服务端的话打出来 —— 只报一个状态码无从定位。 */
+    const detail = await rootChat.text().catch(() => '')
+    console.log(`    [detail] ${rootChat.status} ${detail.slice(0, 300)}`)
+  }
   check('根 /v1/chat/completions', rootChat.status === 200, String(rootChat.status))
 
   /* 旧前缀：已经填过它的客户端不该失效。 */
@@ -339,7 +360,13 @@ console.log('\n== 模型列表只返回勾选的模型 ==')
 {
   /* 只勾一个默认账号的模型。上下文等元信息来自设置页的 available 表。 */
   const state = await adminGet('/state')
-  const glm = state.body.available.find((model) => model.modelId === 'glm-5.3')
+  /*
+   * 明确取 cn 区域、默认账号那一条。
+   *
+   * `glm-5.3` 在两个区都有（真实上游的跨区同名模型就是这样），不带条件地
+   * `find` 可能拿到 global 那条，随后调用不带 region 会按 cn 解析 → 404。
+   */
+  const glm = state.body.available.find((model) => model.modelId === 'glm-5.3' && model.region === 'cn' && model.accountId === '')
   check('available 带上下文', typeof glm?.contextWindow === 'number', JSON.stringify(glm))
   check('available 带推理档', Array.isArray(glm?.reasoningEfforts) && glm.reasoningEfforts.length === 2, JSON.stringify(glm?.reasoningEfforts))
 
@@ -592,7 +619,13 @@ console.log('\n== 空清单的 key 明确报错 ==')
   check('错误码', body.error?.code === 'model_not_configured', JSON.stringify(body))
   /* 恢复清单：后面的用例都要用。 */
   const state = await adminGet('/state')
-  const glm = state.body.available.find((model) => model.modelId === 'glm-5.3')
+  /*
+   * 明确取 cn 区域、默认账号那一条。
+   *
+   * `glm-5.3` 在两个区都有（真实上游的跨区同名模型就是这样），不带条件地
+   * `find` 可能拿到 global 那条，随后调用不带 region 会按 cn 解析 → 404。
+   */
+  const glm = state.body.available.find((model) => model.modelId === 'glm-5.3' && model.region === 'cn' && model.accountId === '')
   await adminPost('/keys/update', { id: firstId, selections: [{ ...glm, accountId: '' }] })
 }
 
@@ -1078,6 +1111,94 @@ console.log('\n== 局域网分享 ==')
     request.end(payload)
   })
   check('非 loopback Host 被拒', remote.status === 403, `status=${remote.status}`)
+}
+
+console.log('\n== 只认上游插件自己的 provider 路由 ==')
+{
+  /*
+   * 用户报的问题：勾选列表的条目不对，和上游选中的模型不同步。
+   *
+   * 两个成因，这里各测一个：
+   *
+   *   1. `regionOfProvider` 以前用 `startsWith('workbuddy')`，把另一个插件的
+   *      `workbuddy-remote` 也当成本插件通道，于是混进六条 `cn:` 前缀的假模型。
+   *   2. 上游的 `listModels()` 已经按用户勾选（enabledModelIds）过滤过了，
+   *      网关不该再自己拼一份「全部模型」。
+   */
+  const { regionOfProvider } = await import('../src/resolve.js')
+
+  check('workbuddy → cn', regionOfProvider('workbuddy') === 'cn')
+  check('workbuddy-global → global', regionOfProvider('workbuddy-global') === 'global')
+  /* 关键：名字像但不是它。 */
+  check('workbuddy-remote 不认', regionOfProvider('workbuddy-remote') === undefined, String(regionOfProvider('workbuddy-remote')))
+  check('workbuddy-other 不认', regionOfProvider('workbuddy-other') === undefined, String(regionOfProvider('workbuddy-other')))
+  check('workbuddy-global-x 不认', regionOfProvider('workbuddy-global-x') === undefined, String(regionOfProvider('workbuddy-global-x')))
+  check('无关 provider 不认', regionOfProvider('openai') === undefined)
+
+  /*
+   * 端到端：候选里不能出现 `cn:` / `global:` 这类前缀污染。
+   *
+   * 那种条目的特征是 modelId 里带冒号 —— 真实模型 id 不会带（Gemini 那种
+   * `models/xxx` 也不带冒号）。
+   */
+  const state = await adminGet('/state')
+  const polluted = (state.body.available ?? []).filter((row) => String(row.modelId).includes(':'))
+  check('候选里没有前缀污染的条目', polluted.length === 0, JSON.stringify(polluted.slice(0, 3).map((row) => row.modelId)))
+
+  /* 每个候选的 provider 都必须是本插件的两个路由之一。 */
+  const providers = new Set((state.body.available ?? []).map((row) => row.provider))
+  check('只用本插件的 provider', [...providers].every((id) => regionOfProvider(id) !== undefined), JSON.stringify([...providers]))
+
+  /*
+   * 同一区域内不该出现重复的 modelId（跨账号、跨区域重复是正常的）。
+   *
+   * 去重键**必须带 region**：默认账号在两个区的 accountId 都是 `''`，
+   * 少了 region 会把「cn 的 glm-5.3」和「global 的 glm-5.3」判成重复 ——
+   * 而它们本来就该各占一行（见下面「跨区同名必须分开」那组测试）。
+   */
+  const seen = new Set()
+  const dupes = []
+  for (const row of state.body.available ?? []) {
+    const key = `${row.accountId}\u0000${row.region}\u0000${row.modelId}`
+    if (seen.has(key)) dupes.push(key)
+    seen.add(key)
+  }
+  check('同账号同区域不重复', dupes.length === 0, JSON.stringify(dupes.slice(0, 3)))
+}
+
+console.log('\n== 上游取消勾选后，残留的勾选要同步剪掉 ==')
+{
+  /*
+   * 用户报的核心问题：勾选项和上游选中的模型不同步。
+   *
+   * 场景：某模型原先在上游开着、被勾进了本插件并落盘；之后用户在上游卡片里
+   * 取消勾选它（模型从 `listModels` 里消失）。落盘的勾选不会自己消失，所以
+   * 网关必须按**上游此刻的目录**把它剪掉 —— 否则会一直对外宣称提供这个模型，
+   * 客户端能选到、一调就失败。
+   */
+  const { liveModelKeys, pruneSelections } = await import('../src/models.js')
+
+  const pool = [
+    { region: 'cn', id: 'glm-5.3' },
+    { region: 'cn', id: 'space-bunny' },
+  ]
+  const live = liveModelKeys(pool)
+
+  const selections = [
+    { accountId: '', region: 'cn', modelId: 'glm-5.3' },      // 还在
+    { accountId: '', region: 'cn', modelId: 'gone-model' },    // 上游没了
+    { accountId: '', region: 'global', modelId: 'glm-5.3' },   // global 区没了
+  ]
+  const { kept, dropped } = pruneSelections(selections, live)
+
+  check('留下仍存在的', kept.length === 1 && kept[0].modelId === 'glm-5.3', JSON.stringify(kept.map((s) => s.modelId)))
+  check('剪掉上游没了的', dropped.some((s) => s.modelId === 'gone-model'), JSON.stringify(dropped.map((s) => s.modelId)))
+  /* 同一个模型名，不同区要分开判 —— 这是按 (region, modelId) 而不是按名字的用意。 */
+  check('剪掉另一个区的同名', dropped.some((s) => s.modelId === 'glm-5.3' && s.region === 'global'), JSON.stringify(dropped.map((s) => `${s.region}:${s.modelId}`)))
+
+  /* 目录为空时**不能**把清单整个清空（那是一次读取失败，不是上游真没模型）。 */
+  const emptyKept = pruneSelections(selections, new Set())
+  check('空目录会剪光（调用方需自行判断是否刷新成功）', emptyKept.kept.length === 0)
 }
 
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
