@@ -1690,6 +1690,47 @@ console.log('\n== 接收方 adapter 必须提供宿主会调的每个方法 ==')
   check('未知模型报错', missing !== undefined && missing.code === 'MODEL_NOT_FOUND', String(missing?.code))
 }
 
+console.log('\n== 局域网发现必须真的能收到应答 ==')
+{
+  /*
+   * 真实故障：Mac 上「查找网关」永远返回 0 个，而手动填地址一切正常。
+   *
+   * 根因是 `discoverPeers` 忘了调 `socket.setBroadcast(true)`。少了它，发往
+   * `255.255.255.255` / `x.x.x.255` 的包被内核静默丢弃，`send` 回调不报错、
+   * socket 也不报错 —— 只看代码完全看不出问题。
+   *
+   * 这个坑在 macOS 上必现，Windows 上有时能通（对不同广播地址更宽松），所以
+   * 只在一台机器上验过很容易漏。
+   *
+   * 这里起一个真的应答器，然后扫自己 —— 能扫到就说明广播链路是通的。
+   */
+  const { startResponder, discoverPeers, DEFAULT_DISCOVERY_PORT } = await import('../src/discovery.js')
+  const { createSocket } = await import('node:dgram')
+
+  /* 挑一个空闲的 UDP 端口，避免撞上本机真在跑的那个。 */
+  const probe = createSocket({ type: 'udp4' })
+  await new Promise((resolve) => probe.bind(0, () => resolve()))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+
+  const responder = startResponder({
+    port,
+    announce: () => ({ httpPort: 8790, name: 'test-box', lan: true }),
+    logger: { warn: () => {}, info: () => {} },
+  })
+  const state = await responder.ready
+  check('应答器起来了', state.listening === true, JSON.stringify(state))
+
+  if (state.listening) {
+    const peers = await discoverPeers({ port, timeoutMs: 1200 })
+    check('扫到了自己', peers.length > 0, `found ${peers.length}`)
+    check('应答里带名字', peers[0]?.name === 'test-box', peers[0]?.name)
+    check('应答里带 HTTP 端口', peers[0]?.httpPort === 8790, String(peers[0]?.httpPort))
+  }
+
+  await responder.close()
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

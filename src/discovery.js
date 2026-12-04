@@ -55,6 +55,22 @@ export async function discoverPeers({ port = DEFAULT_DISCOVERY_PORT, timeoutMs =
     socket.bind(0, () => resolve())
   })
 
+  /*
+   * **必须显式打开广播权限。**
+   *
+   * 少了这一句，发往 `255.255.255.255` / `x.x.x.255` 的包会被内核静默丢弃
+   * （`EACCES`），但 `send` 的回调不会报错、socket 也不报错 —— 表现为「扫描永远
+   * 返回 0 个，而手动填地址一切正常」。
+   *
+   * 这个坑在 macOS 上必现，在 Windows 上有时能通（对不同广播地址更宽松），所以
+   * 只在一台机器上测过的话很容易漏掉。
+   */
+  try {
+    socket.setBroadcast(true)
+  } catch (error) {
+    logger?.warn?.(`workbuddy-gateway: could not enable broadcast: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
   socket.on('message', (buffer, remote) => {
     const reply = parseAnnouncement(buffer)
     if (reply === undefined) return
