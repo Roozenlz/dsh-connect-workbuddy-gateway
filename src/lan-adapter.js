@@ -57,34 +57,70 @@ export function decodeModelId(value) {
 /**
  * 造一个 adapter：把 DSH 的调用转到远端网关。
  *
- * ## 为什么必须继承 `LlmAdapter`
+ * ## 为什么不用 `extends LlmAdapter`
  *
- * 最初这里用鸭子类型（一个带同名方法的普通对象），注册成功、模型也出现在选择器里，
- * 但一发起对话就报：
+ * 理论上该继承它，但**那个包在运行时分母解析不到**：
+ *
+ * ```
+ * import('@deepseek-ai/dsh-llm')
+ *   -> ERR_MODULE_NOT_FOUND
+ * ```
+ *
+ * `@deepseek-ai/*` 这些运行时包打在 DSH 的 `app.asar` 里，宿主并不通过 node 的模块
+ * 解析把它们暴露给插件；插件拿到 `llm` 服务靠的是 `ctx.get('llm')`，不是 import。
+ * 实测两台机器（Windows 装了上游插件、Mac 没装）都解析不到，所以这不是安装位置的
+ * 偶然问题。
+ *
+ * ## 那就把基类该做的事自己实现
+ *
+ * `LlmAdapter` 的声明（宿主 inspect 给出的原文）只有八个方法，其中 `prepareCall`
+ * 是**唯一一个有实际逻辑的默认实现**，文档说它：
+ *
+ *   > Resolve one call under its current adapter registration.
+ *
+ * 也就是 `resolveModel` + 一个绑定当前注册的 `stream`。这两件事我这里都有，所以
+ * 自己组合即可 —— 这也正是之前漏掉它导致崩溃的那一步。
+ *
+ * ## 教训
+ *
+ * 早先这里是个「只有同名方法的普通对象」，注册和列表都正常、模型也出现在选择器
+ * 里，但第一次对话就报：
  *
  * ```
  * registration.adapter.prepareCall is not a function
  * ```
  *
- * 因为宿主**不只调我实现的那几个方法**。`prepareCall` 是基类提供的（它把
- * `resolveModel` 与 `stream` 组合成一次带注册快照的调用），普通对象没有它，
- * 运行时直接崩。基类还提供 `providerRetryPolicy` / `imageRequestPricing` 等默认
- * 实现，将来宿主新增方法时也会跟着有。
- *
- * `LlmAdapter` 从 `@deepseek-ai/dsh-llm` 导入 —— 上游插件同样从这里取符号，
- * 说明 DSH 运行时会把这些包注入到插件的模块解析路径里。
+ * 宿主**不只调你实现的那几个方法**。所以这里把基类的八个方法全部提供，一个不落。
  *
  * @param options 配置
  * @param options.getPeers 返回当前 peers 的函数（每次现读，接入/断开立刻生效）
  * @param options.logger 日志
- * @param options.Adapter `LlmAdapter` 基类
  */
-export function createLanAdapter({ getPeers, logger, Adapter }) {
-  class LanAdapter extends Adapter {
+export function createLanAdapter({ getPeers, logger }) {
+  const adapter = {
     /** 宿主要显示的 provider 名字。 */
     providerInfo(provider) {
       return { id: provider, name: 'WorkBuddy（局域网接入）' }
-    }
+    },
+
+    /** 没有自定义重试策略，交给宿主默认。 */
+    providerRetryPolicy() {
+      return undefined
+    },
+
+    /** 远端投影会丢掉图片，所以没有图片定价。 */
+    imageRequestPricing() {
+      return undefined
+    },
+
+    /** 同上：给一个不放大图片的兜底尺寸。 */
+    imageRequestTarget(_provider, _model, image) {
+      return {
+        width: image?.width ?? 0,
+        height: image?.height ?? 0,
+        maxBytes: image?.bytes ?? 0,
+      }
+    },
 
     /**
      * 列出所有已接入网关的模型。
@@ -104,7 +140,7 @@ export function createLanAdapter({ getPeers, logger, Adapter }) {
         }
       }
       return out
-    }
+    },
 
     /** 解析一个模型的元信息。上下文窗口必须给数值，否则长对话会被截断。 */
     async resolveModel(provider, model) {
@@ -125,78 +161,94 @@ export function createLanAdapter({ getPeers, logger, Adapter }) {
           ? {}
           : { reasoning: { efforts: efforts.map((effort) => ({ id: effort, name: effort })) } }),
       }
-    }
+    },
 
     /**
-     * 起一条流。
+     * 准备一次调用 —— **这是宿主真正走的那条路**。
      *
-     * 把 DSH 的 `GenerateOptions` 翻成 OpenAI Chat 请求发给远端网关，再把回来的
-     * SSE 翻成 `StreamChunk`。**失败也走 chunk 通道**（terminal error finish），
-     * 不在生成器里抛 —— 与 host-backend.js 同一个理由：调用方先 `break` 时，
-     * 生成器里的 throw 会被吞掉，表现为「流正常结束、错误消失」。
+     * 基类的默认实现就是「解析模型 + 交出绑定当前注册的 stream」；这里自己写，
+     * 因为基类解析不到（见文件头）。返回值形状必须带 `model` 与 `stream`。
+     *
+     * `signal` 透传给远端请求：用户在 DSH 里点停止时，那条 HTTP 流要一起断。
      */
-    async *stream(options) {
-      const found = findPeerModel(getPeers(), options.model)
-      if (found === undefined) {
-        yield finishError(`the gateway for this model is no longer connected: ${options.model}`)
-        return
+    async prepareCall(provider, model, signal) {
+      const resolved = await this.resolveModel(provider, model)
+      return {
+        model: resolved,
+        stream: (options) => this.stream({ ...options, provider, model, ...(signal === undefined ? {} : { signal }) }),
       }
-      const { peer, modelId } = found
-
-      const body = buildChatRequest(modelId, options)
-      let response
-      try {
-        response = await fetch(`${peer.baseUrl}/v1/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${peer.secret}`,
-          },
-          body: JSON.stringify(body),
-          signal: options.signal,
-        })
-      } catch (error) {
-        yield finishError(describeFetchFailure(error))
-        return
-      }
-
-      if (!response.ok) {
-        /* 把远端的错误读出来给用户看，而不是只说「失败了」。 */
-        const text = await response.text().catch(() => '')
-        yield finishError(describeHttpFailure(response.status, text))
-        return
-      }
-      if (response.body === null) {
-        yield finishError('the gateway returned no stream body')
-        return
-      }
-
-      const state = { index: 0, textIndex: -1, reasoningIndex: -1, tools: new Map() }
-      try {
-        for await (const event of readChatSse(response.body)) {
-          for (const chunk of chunksOf(event, state)) yield chunk
-        }
-      } catch (error) {
-        if (options.signal?.aborted === true) {
-          yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'cancelled', code: 'ABORTED' } } }
-          return
-        }
-        yield finishError(describeFetchFailure(error))
-        return
-      }
-
-      /*
-       * 收尾：把还没关的 block 关掉。
-       *
-       * DSH 依赖 `block-end` 才能把工具调用交给执行层；漏掉它，模型「调了工具」
-       * 但会话里什么都没发生。
-       */
-      for (const chunk of closeBlocks(state)) yield chunk
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    }
+    },
   }
 
-  return new LanAdapter()
+  /**
+   * 起一条流。
+   *
+   * 把 DSH 的 `GenerateOptions` 翻成 OpenAI Chat 请求发给远端网关，再把回来的
+   * SSE 翻成 `StreamChunk`。**失败也走 chunk 通道**（terminal error finish），
+   * 不在生成器里抛 —— 与 host-backend.js 同一个理由：调用方先 `break` 时，
+   * 生成器里的 throw 会被吞掉，表现为「流正常结束、错误消失」。
+   */
+  adapter.stream = async function* stream(options) {
+    const found = findPeerModel(getPeers(), options.model)
+    if (found === undefined) {
+      yield finishError(`the gateway for this model is no longer connected: ${options.model}`)
+      return
+    }
+    const { peer, modelId } = found
+
+    const body = buildChatRequest(modelId, options)
+    let response
+    try {
+      response = await fetch(`${peer.baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${peer.secret}`,
+        },
+        body: JSON.stringify(body),
+        signal: options.signal,
+      })
+    } catch (error) {
+      yield finishError(describeFetchFailure(error))
+      return
+    }
+
+    if (!response.ok) {
+      /* 把远端的错误读出来给用户看，而不是只说「失败了」。 */
+      const text = await response.text().catch(() => '')
+      yield finishError(describeHttpFailure(response.status, text))
+      return
+    }
+    if (response.body === null) {
+      yield finishError('the gateway returned no stream body')
+      return
+    }
+
+    const state = { index: 0, textIndex: -1, reasoningIndex: -1, tools: new Map() }
+    try {
+      for await (const event of readChatSse(response.body)) {
+        for (const chunk of chunksOf(event, state)) yield chunk
+      }
+    } catch (error) {
+      if (options.signal?.aborted === true) {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'cancelled', code: 'ABORTED' } } }
+        return
+      }
+      yield finishError(describeFetchFailure(error))
+      return
+    }
+
+    /*
+     * 收尾：把还没关的 block 关掉。
+     *
+     * DSH 依赖 `block-end` 才能把工具调用交给执行层；漏掉它，模型「调了工具」
+     * 但会话里什么都没发生。
+     */
+    for (const chunk of closeBlocks(state)) yield chunk
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  return adapter
 }
 
 /**

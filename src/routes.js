@@ -978,6 +978,53 @@ async function dispatchAdmin(req, res, ctx, env) {
       return
     }
 
+    if (method === 'POST' && path === '/lan/probe') {
+      /*
+       * 自检：宿主能不能真的用这个 provider 发起一次调用。
+       *
+       * 起因是一个真实故障 —— adapter 只是「方法名相同」的普通对象时，注册和
+       * 列表都正常（模型出现在选择器里），但第一次对话就崩：
+       *
+       *   registration.adapter.prepareCall is not a function
+       *
+       * 因为这个方法是 `LlmAdapter` 基类提供的。只看「注册成功」不够，必须让
+       * 宿主真的解析一个模型，才能证明整条路径可用。
+       *
+       * 这里用 `resolveModelInfo`（它会走到 adapter 的 resolveModel），不发起
+       * 真实对话 —— 那个要花钱，用户自己会试。
+       */
+      const body = await readJsonBody(req)
+      const llm = ctx.get('llm')
+      if (llm === undefined) {
+        sendJson(res, 503, { error: 'no llm service' })
+        return
+      }
+      const modelId = typeof body?.modelId === 'string' && body.modelId !== ''
+        ? body.modelId
+        : (await llm.listModels(LAN_PROVIDER).catch(() => []))[0]?.id
+      if (modelId === undefined) {
+        sendJson(res, 400, { error: 'no model to probe; connect a gateway first' })
+        return
+      }
+      try {
+        const info = await llm.resolveModelInfo(LAN_PROVIDER, modelId)
+        sendJson(res, 200, {
+          ok: true,
+          modelId,
+          name: info?.name,
+          contextWindow: info?.context?.contextWindow,
+          maxTokens: info?.defaultMaxTokens,
+        })
+      } catch (error) {
+        sendJson(res, 500, {
+          ok: false,
+          modelId,
+          error: error instanceof Error ? error.message : String(error),
+          code: error?.code,
+        })
+      }
+      return
+    }
     if (method === 'GET' && path === '/lan/status') {
       /*
        * 接收方的接入状态：宿主认识 `workbuddy-lan` 吗、它现在能列出哪些模型。
