@@ -1731,6 +1731,42 @@ console.log('\n== 局域网发现必须真的能收到应答 ==')
   await responder.close()
 }
 
+console.log('\n== 撤销分享后接入方要能同步 ==')
+{
+  /*
+   * 用户要求：分享方撤销分享时，接入方的已接入列表应该同步。
+   *
+   * 分享方撤销时会连带删掉那把 key（见 /share/revoke），所以接入方下一次请求
+   * 拿到 401。这里验证 401 被识别成「已撤销」，而不是和「网络不通」混在一起
+   * —— 后者不该删掉接入关系。
+   */
+  const { fetchPeerModels } = await import('../src/peers.js')
+
+  const peer = { id: 'p1', baseUrl: 'http://127.0.0.1:1', secret: 'wbg-x', models: [] }
+
+  /* 401 = 撤销。 */
+  const revoked = await fetchPeerModels(peer, async () => ({ status: 401, ok: false, json: async () => ({}) }))
+  check('401 识别为已撤销', revoked.revoked === true, JSON.stringify(revoked))
+  check('撤销带可读提示', typeof revoked.error === 'string' && revoked.error.includes('revoked'), revoked.error)
+
+  /* 403 是来源校验，不该当成撤销。 */
+  const refused = await fetchPeerModels(peer, async () => ({ status: 403, ok: false, json: async () => ({}) }))
+  check('403 不算撤销', refused.revoked === undefined, JSON.stringify(refused))
+
+  /* 网络不通也不该当成撤销 —— 对方可能只是关机。 */
+  const offline = await fetchPeerModels(peer, async () => { throw new Error('ECONNREFUSED') })
+  check('连不上不算撤销', offline.revoked === undefined, JSON.stringify(offline))
+  check('连不上有可读提示', typeof offline.error === 'string' && offline.error.includes('cannot reach'), offline.error)
+
+  /* 正常时返回模型清单。 */
+  const ok = await fetchPeerModels(peer, async () => ({
+    status: 200,
+    ok: true,
+    json: async () => ({ data: [{ id: 'm1', display_name: 'M1', context_window: 1000 }] }),
+  }))
+  check('正常返回模型', ok.models?.length === 1 && ok.models[0].id === 'm1', JSON.stringify(ok.models))
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

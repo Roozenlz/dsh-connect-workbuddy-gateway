@@ -134,7 +134,16 @@ export async function fetchPeerModels(peer, fetchImpl = fetch) {
       headers: { Authorization: `Bearer ${peer.secret}` },
       signal: AbortSignal.timeout(5000),
     })
-    if (response.status === 401) return { error: 'the key this device was given is no longer valid' }
+    /*
+     * 401 是**凭据被撤销**的确定信号：分享方在它那边点了「撤销分享」，那把 key
+     * 就被删了。这时必须标记 `revoked`，调用方据此把本地 peer 也移除 —— 用户的
+     * 要求是「撤销后接入方的列表要同步」。
+     *
+     * 403 不算：那是来源校验（Origin 策略），改个设置就能恢复，不该删掉接入关系。
+     */
+    if (response.status === 401) {
+      return { error: 'this share was revoked by the other device', revoked: true }
+    }
     if (response.status === 403) return { error: 'the gateway refused this device (origin check)' }
     if (!response.ok) return { error: `the gateway answered ${response.status}` }
     const body = await response.json()

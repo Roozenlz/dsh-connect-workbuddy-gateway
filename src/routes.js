@@ -968,6 +968,24 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
       const result = await fetchPeerModels(target)
+      /*
+       * **被撤销了就把本地这条也删掉。**
+       *
+       * 分享方点「撤销分享」时会连带删掉那把 key，这边下一次请求就是 401。
+       * 留着这条 peer 只会让列表里挂一个点了就失败的条目 —— 用户要求「撤销后
+       * 接入方的已接入列表应该同步」。
+       */
+      if (result.revoked === true) {
+        writePeers(peers.filter((entry) => entry.id !== id))
+        sendJson(res, 200, {
+          ok: false,
+          revoked: true,
+          removed: id,
+          error: result.error,
+          peers: readPeers().map(publicPeer),
+        })
+        return
+      }
       if (result.error !== undefined) {
         sendJson(res, 502, { error: result.error })
         return
@@ -975,6 +993,34 @@ async function dispatchAdmin(req, res, ctx, env) {
       target.models = result.models
       writePeers(peers)
       sendJson(res, 200, { ok: true, peer: publicPeer(target) })
+      return
+    }
+    if (method === 'POST' && path === '/peers/verify') {
+      /*
+       * 检查所有已接入的网关是否还有效，把被撤销的清掉。
+       *
+       * 接入方定时跑它 —— 分享方撤销之后，这边最多一个周期就能看到那条消失，
+       * 不必等用户手动点「刷新模型」。
+       */
+      const peers = readPeers()
+      const removed = []
+      const kept = []
+      for (const peer of peers) {
+        const result = await fetchPeerModels(peer)
+        if (result.revoked === true) {
+          removed.push({ id: peer.id, label: peer.label, baseUrl: peer.baseUrl })
+          continue
+        }
+        /* 只是暂时连不上（对方关机/断网）：保留，不清模型缓存。 */
+        if (result.models !== undefined) peer.models = result.models
+        kept.push(peer)
+      }
+      if (removed.length > 0) writePeers(kept)
+      sendJson(res, 200, {
+        ok: true,
+        removed,
+        peers: kept.map(publicPeer),
+      })
       return
     }
 

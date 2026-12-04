@@ -1995,18 +1995,54 @@ window.__ModuleLoader__.load({
         await reload()
       }, [reload])
 
+      /**
+       * 领取被批准的结果。
+       *
+       * 返回后端给的 body，调用方据此判断是「领到了」还是「还在等」——
+       * 自动轮询那段需要这个信息来决定是否停下。
+       */
       const claimPeer = useCallback(async () => {
         const body = await adminPost('/peers/claim', {})
         /*
          * 202 = 那台机器上还没人批准。这不是错误，刷新一下就还在等待态；
          * 抛出去会让界面显示一条红色错误，反而误导。
          */
-        if (body?.pending === true) {
-          await reload()
-          return
-        }
         await reload()
+        return body
       }, [reload])
+
+      /*
+       * **等待批准时自动轮询领取。**
+       *
+       * 之前必须手动点「我已获得批准」—— 对方在另一台机器上点了批准，这边毫无
+       * 感知，用户只能反复点按或切界面。而现在对方批了就该自动接上。
+       *
+       * 只在 `pendingPairing` 存在时跑：没有在等的时候不该空转。间隔 3 秒比
+       * 其他轮询更密 —— 批准是个明确的「现在就能用」时刻，让人等十几秒不合理。
+       *
+       * 领取失败（过期/被撤销）时后端会清掉 pending，下一轮 effect 自然停下，
+       * 界面回到可重新申请的状态，不会一直重试。
+       */
+      const CLAIM_POLL_MS = 3000
+      const waitingNonce = state?.pendingPairing?.nonce
+
+      useEffect(() => {
+        if (waitingNonce === undefined || waitingNonce === '') return undefined
+        let stopped = false
+        const tick = async () => {
+          if (stopped) return
+          try {
+            const body = await claimPeer()
+            /* 领到了：reload 已经跑过，effect 会因为 pending 消失而卸载。 */
+            if (body?.ok === true) stopped = true
+          } catch {
+            /* 领取失败由后端清 pending，下一轮 effect 会自己停。 */
+          }
+        }
+        void tick()
+        const timer = setInterval(() => { void tick() }, CLAIM_POLL_MS)
+        return () => { stopped = true; clearInterval(timer) }
+      }, [waitingNonce, claimPeer])
 
       /*
        * 放弃当前这次等待，重新开始。
@@ -2028,6 +2064,34 @@ window.__ModuleLoader__.load({
         await adminPost('/peers/refresh', { id })
         await reload()
       }, [reload])
+
+      /*
+       * **定期检查已接入的网关是否还有效。**
+       *
+       * 分享方撤销分享后，那边删掉了 key，这边下一次请求会拿到 401。只在用户
+       * 手动点「刷新模型」时才检查的话，已撤销的条目会一直挂在列表里、点了就
+       * 失败。这里在 client 模式下定时校验，撤销后最多一个周期就同步消失。
+       *
+       * 30 秒：这不是一个「等结果」的场景，用户不会盯着它，频率低一些即可。
+       * 只在 client 模式且有 peers 时跑，其他情况不空转。
+       */
+      const VERIFY_PEERS_MS = 30000
+      const isClientMode = state?.mode === 'client'
+      const peerCount = state?.peers?.length ?? 0
+
+      useEffect(() => {
+        if (!isClientMode || peerCount === 0) return undefined
+        const tick = async () => {
+          try {
+            const body = await adminPost('/peers/verify', {})
+            if ((body?.removed?.length ?? 0) > 0) await reload()
+          } catch {
+            /* 校验失败（对方暂时连不上）不该影响界面。 */
+          }
+        }
+        const timer = setInterval(() => { void tick() }, VERIFY_PEERS_MS)
+        return () => clearInterval(timer)
+      }, [isClientMode, peerCount, reload])
 
       /*
        * 当前是哪种角色。整套配置项按它切换（见下面的渲染）。
