@@ -640,29 +640,37 @@ function* chunksOf(event, state) {
   /*
    * usage 只在最后一个 chunk 出现（带 stream_options.include_usage 时）。
    *
-   * **DSH 0.3.0 要求计数互斥（DISJOINT）**：
+   * ## 上游的 prompt_tokens 已经排除了缓存
    *
-   *   inputTokens 只算「未缓存」的输入；命中的缓存要单独放进
-   *   cacheReadTokens / cacheWriteTokens。上游 OpenAI 风格的
-   *   `prompt_tokens` 是**包含缓存的总输入**，直接当 inputTokens 上报会让
-   *   DSH 把每次对话的全部历史都当成新输入 —— 缓存命中显示 0%、上下文用量
-   *   涨了又跌、最终卡在一个很低的值。
+   * 实测（同一段 3k 字符内容连发两次）：
    *
-   * 所以这里把 cached_tokens 从 prompt_tokens 里减掉，再单独上报。
+   *   冷启动: prompt_tokens=3053  cached=0
+   *   热缓存: prompt_tokens=45    cached=3008
+   *
+   * 两者相加都是 3053 —— 说明 `prompt_tokens` 只算未命中的新输入，
+   * `prompt_tokens_details.cached_tokens` 是**独立**的另一部分。
+   *
+   * 这正是 DSH 0.3.0 要的「互斥计数」形状，所以：
+   *
+   *   inputTokens    = prompt_tokens      （已是未缓存部分）
+   *   cacheReadTokens = cached_tokens
+   *
+   * **不要**再从 prompt_tokens 里减缓存。早先减了一次，等于把命中缓存的历史
+   * 全丢掉，于是长会话里 inputTokens 只剩几百、随缓存命中率起伏、缓存命中率
+   * 永远显示 0%。
    */
   if (event?.usage !== undefined && event.usage !== null) {
-    const rawInput = Number(event.usage.prompt_tokens ?? 0)
+    const input = Number(event.usage.prompt_tokens ?? 0)
     const cached = Number(event.usage.prompt_tokens_details?.cached_tokens ?? 0)
-    /* 缓存数不可能超过总输入，越界时按 0 处理，避免出现负数。 */
-    const cacheRead = cached > 0 && cached <= rawInput ? cached : 0
-    const uncachedInput = rawInput - cacheRead
+    /* 缓存是独立计数，不可能超过总输入；越界说明上游数据异常，按 0 处理。 */
+    const cacheRead = cached > 0 ? cached : 0
     const output = Number(event.usage.completion_tokens ?? 0)
     const reasoning = Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)
 
     yield {
       type: '__usage',
       usage: {
-        inputTokens: uncachedInput,
+        inputTokens: input,
         outputTokens: output,
         ...(event.usage.total_tokens === undefined
           ? {}

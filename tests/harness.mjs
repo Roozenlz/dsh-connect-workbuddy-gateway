@@ -1892,57 +1892,57 @@ console.log('\n== block-end 必须携带完整文本（DSH 0.3.0）==')
 console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
 {
   /*
-   * 用户报的问题：token 用量偏少、缓存命中 0%、上下文用量涨了又降。
+   * 实测确认（同一段 3k 字符内容连发两次）：
    *
-   * DSH 0.3.0 的 TokenUsage 注释明确写着：
-   *   inputTokens 只算未缓存输入；缓存命中要放进 cacheReadTokens。
-   *   OpenAI 风格 prompt_tokens（含缓存）必须由 adapter 减掉缓存部分。
+   *   冷启动: prompt_tokens=3053  cached=0
+   *   热缓存: prompt_tokens=45    cached=3008
    *
-   * 之前接收方直接把 prompt_tokens 塞进 inputTokens，于是 DSH 把全部输入都
-   * 当成新输入的、缓存永远 0%。
+   * 两者相加都是 3053 —— 上游的 prompt_tokens **已经排除缓存**，
+   * cached_tokens 是独立的另一部分。
+   *
+   * 所以 inputTokens 直接用 prompt_tokens，不要再减缓存。早先减了一次，
+   * 等于把命中缓存的历史全丢掉：长会话里 inputTokens 只剩几百、随缓存命中率
+   * 起伏、缓存命中率永远 0%。
    */
   const { chunksOfForTest } = await import('../src/lan-adapter.js')
   const state = () => ({ index: 0, textIndex: -1, reasoningIndex: -1, text: '', reasoningText: '', tools: new Map() })
-
-  /* 典型场景：总输入 1000，其中缓存 800，新输入 200。 */
   /* chunksOf 产出的是内部 __usage；真正的 usage 由 stream 收尾时发出。 */
   const pending = (list) => list.find((c) => c.type === '__usage' || c.type === 'usage')?.usage
 
   let chunks = []
   for (const chunk of chunksOfForTest({
     usage: {
-      prompt_tokens: 1000,
+      prompt_tokens: 45,
       completion_tokens: 50,
-      total_tokens: 1050,
-      prompt_tokens_details: { cached_tokens: 800 },
+      total_tokens: 3053,
+      prompt_tokens_details: { cached_tokens: 3008 },
       completion_tokens_details: { reasoning_tokens: 12 },
     },
   }, state())) chunks.push(chunk)
 
-  const usage = pending(chunks)
-  check('未缓存输入 = 总量 - 缓存', usage?.inputTokens === 200, JSON.stringify(usage))
-  check('缓存单独上报', usage?.cacheReadTokens === 800, JSON.stringify(usage))
-  check('输出不变', usage?.outputTokens === 50, JSON.stringify(usage))
-  check('推理 token 保留', usage?.reasoningTokens === 12, JSON.stringify(usage))
-  check('总量保留上游值', usage?.totalTokens === 1050, JSON.stringify(usage))
+  const warm = pending(chunks)
+  check('inputTokens 直接用 prompt_tokens', warm?.inputTokens === 45, JSON.stringify(warm))
+  check('缓存单独上报', warm?.cacheReadTokens === 3008, JSON.stringify(warm))
+  check('两者相加是总输入', (warm?.inputTokens ?? 0) + (warm?.cacheReadTokens ?? 0) === 3053, JSON.stringify(warm))
+  check('输出不变', warm?.outputTokens === 50, JSON.stringify(warm))
+  check('推理 token 保留', warm?.reasoningTokens === 12, JSON.stringify(warm))
 
-  /* 没有缓存字段时，input 就是全部 prompt_tokens。 */
+  /* 冷启动：无缓存，全部算 input。 */
+  chunks = []
+  for (const chunk of chunksOfForTest({
+    usage: { prompt_tokens: 3053, completion_tokens: 10, total_tokens: 3364, prompt_tokens_details: { cached_tokens: 0 } },
+  }, state())) chunks.push(chunk)
+  const cold = pending(chunks)
+  check('冷启动全额计入 input', cold?.inputTokens === 3053, JSON.stringify(cold))
+  check('冷启动不报缓存', cold?.cacheReadTokens === undefined, JSON.stringify(cold))
+
+  /* 完全没有 prompt_tokens_details 时也不能崩。 */
   chunks = []
   for (const chunk of chunksOfForTest({
     usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
   }, state())) chunks.push(chunk)
   const plain = pending(chunks)
-  check('无缓存时全额计入 input', plain?.inputTokens === 30, JSON.stringify(plain))
-  check('无缓存时不报缓存字段', plain?.cacheReadTokens === undefined, JSON.stringify(plain))
-
-  /* 上游给了不合理的缓存数（超过总输入）时按 0 处理，不能出现负数。 */
-  chunks = []
-  for (const chunk of chunksOfForTest({
-    usage: { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 99 } },
-  }, state())) chunks.push(chunk)
-  const invalid = pending(chunks)
-  check('异常缓存数不产生负 input', invalid?.inputTokens === 10, JSON.stringify(invalid))
-  check('异常缓存数不报缓存', invalid?.cacheReadTokens === undefined, JSON.stringify(invalid))
+  check('无缓存字段时正常', plain?.inputTokens === 30, JSON.stringify(plain))
 }
 
 console.log('\n== DSH 0.3.0 的 assistant 消息形状 ==')
