@@ -2009,6 +2009,31 @@ console.log('\n== DSH 0.3.0 的 assistant 消息形状 ==')
     ],
   })
   check('工具结果的 message.text 被读取', toolTextShape.messages.find((m) => m.role === 'tool')?.content === '工具结果正文')
+
+  /*
+   * assistant 消息的 reasoning 块不能丢。
+   *
+   * 真实会话里 40 条 assistant 消息合计只剩 507 字符，而它们的 reasoning 块
+   * 动辄一两千字符 —— 只取 text 块会丢掉最长的那部分。
+   */
+  const withReasoning = buildChatRequest('m1', {
+    model: 'm1',
+    messages: [
+      { role: 'user', content: '问题' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: '这是思考过程' },
+          { type: 'text', text: '这是回答' },
+          { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' },
+        ],
+      },
+    ],
+  })
+  const assistantMsg = withReasoning.messages.find((m) => m.role === 'assistant')
+  check('reasoning 块被保留', (assistantMsg?.content ?? '').includes('这是思考过程'), JSON.stringify(assistantMsg?.content))
+  check('text 块被保留', (assistantMsg?.content ?? '').includes('这是回答'), JSON.stringify(assistantMsg?.content))
+  check('工具调用仍被提取', assistantMsg?.tool_calls?.length === 1, JSON.stringify(assistantMsg?.tool_calls))
 }
 
 console.log('\n== 模型能力必须完整继承给局域网 ==')

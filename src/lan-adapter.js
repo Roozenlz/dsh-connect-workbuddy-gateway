@@ -393,12 +393,15 @@ export function buildChatRequest(modelId, options) {
     }
     if (message.role === 'assistant') {
       /*
-       * DSH 0.3.0 的 assistant 消息文本可能在 `message.text`，也可能在
-       * `message.content` 的文本块里。两个都取 —— 只看 content 的话，历史回复
-       * 会整段丢失，上游每次只看到「系统提示词 + 当前问题」，prompt_tokens
-       * 永远只有几十，上下文条也一直很低（本地模型没这个问题）。
+       * DSH 0.3.0 的 assistant 消息没有顶层 `text`，正文和思考都在
+       * `content` 的块数组里：`reasoning` 块是思考过程，`text` 块是回答。
+       *
+       * **两块都要取**。只取 `text` 会丢掉全部思考内容 —— 实测一组长会话里
+       * 40 条 assistant 消息合计只剩 507 字符，而它们的 reasoning 块动辄
+       * 一两千字符。丢掉的后果是发给上游的历史远比会话里看到的短，上下文
+       * 用量与明细对不上。
        */
-      const text = textOfMessage(message)
+      const text = textOfAssistant(message)
       const calls = []
       for (const block of Array.isArray(message.content) ? message.content : []) {
         if (block?.type !== 'tool-call') continue
@@ -453,6 +456,41 @@ export function buildChatRequest(modelId, options) {
  *
  * @param message 宿主消息
  */
+/**
+ * 取一条 assistant 消息的完整可见文本：思考 + 回答。
+ *
+ * DSH 0.3.0 的 assistant 消息形如：
+ *
+ *   { role:'assistant', content:[{type:'reasoning',text:'…'}, {type:'text',text:'…'}, {type:'tool-call',…}] }
+ *
+ * 没有顶层 `text` 字段。只取 `text` 块会丢掉全部 reasoning —— 那往往是这条消息
+ * 里最长的一段，丢掉后发给上游的历史远短于会话实际内容。
+ *
+ * @param message 宿主消息
+ */
+function textOfAssistant(message) {
+  if (message === null || typeof message !== 'object') return ''
+  /* 少数版本可能仍给顶层 text。 */
+  if (typeof message.text === 'string' && message.text !== '') {
+    const blocks = reasoningAndText(message.content)
+    return blocks === '' ? message.text : `${blocks}\n${message.text}`
+  }
+  return reasoningAndText(message.content)
+}
+
+/** 把 reasoning 与 text 块拼起来，保持它们在流里的先后顺序。 */
+function reasoningAndText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    if (block.type !== 'text' && block.type !== 'reasoning') continue
+    if (typeof block.text === 'string' && block.text !== '') parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
 function textOfMessage(message) {
   if (message === null || typeof message !== 'object') return ''
   /* 优先 message.text：0.3.0 的 assistant 消息用它承载正文。 */
