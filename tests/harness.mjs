@@ -1980,6 +1980,35 @@ console.log('\n== DSH 0.3.0 的 assistant 消息形状 ==')
   /* 三条消息都在，顺序不乱。 */
   check('历史保持三条', newShape.messages.length === 4, String(newShape.messages.length))
   check('顺序正确', newShape.messages.map((m) => m.role).join(',') === 'system,user,assistant,user', newShape.messages.map((m) => m.role).join(','))
+
+  /*
+   * 工具结果也必须走同一条读取路径。
+   *
+   * 工具结果在上下文明细里能占到一半以上；如果只读 content 块而正文其实在
+   * `message.text`，发出去的就是空串，上游 prompt_tokens 会小得离谱。
+   */
+  const withTool = buildChatRequest('m1', {
+    model: 'm1',
+    messages: [
+      { role: 'user', content: '读文件' },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '工具结果正文' }] },
+    ],
+  })
+  const toolMsg = withTool.messages.find((m) => m.role === 'tool')
+  check('工具结果正文被送出', toolMsg?.content === '工具结果正文', JSON.stringify(toolMsg?.content))
+  check('工具结果带上 tool_call_id', toolMsg?.tool_call_id === 'c1', String(toolMsg?.tool_call_id))
+
+  /* 正文在 message.text 的形状也要能取到。 */
+  const toolTextShape = buildChatRequest('m1', {
+    model: 'm1',
+    messages: [
+      { role: 'user', content: '读文件' },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', text: '工具结果正文', content: [] },
+    ],
+  })
+  check('工具结果的 message.text 被读取', toolTextShape.messages.find((m) => m.role === 'tool')?.content === '工具结果正文')
 }
 
 console.log('\n== 模型能力必须完整继承给局域网 ==')

@@ -380,7 +380,14 @@ export function buildChatRequest(modelId, options) {
       messages.push({
         role: 'tool',
         tool_call_id: message.toolCallId,
-        content: textOfBlocks(message.content),
+        /*
+         * 必须用 `textOfMessage`，不能只看 content 块。
+         *
+         * DSH 0.3.0 的工具结果正文在 `message.text`。只读 content 会让工具结果
+         * 全部变成空串发出去 —— 上游收到的 prompt 里没有工具输出，usage 自然
+         * 只有几 k，而上下文明细里「工具结果」占了大头（可达 50%+），两者对不上。
+         */
+        content: textOfMessage(message),
       })
       continue
     }
