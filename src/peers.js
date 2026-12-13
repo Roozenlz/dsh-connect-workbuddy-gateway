@@ -91,6 +91,16 @@ function normalizePeer(value) {
         ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
         ...(typeof model.maxTokens === 'number' ? { maxTokens: model.maxTokens } : {}),
         ...(Array.isArray(model.reasoningEfforts) ? { reasoningEfforts: model.reasoningEfforts.filter((e) => typeof e === 'string') } : {}),
+        /*
+         * 这里是**白名单**，漏掉的字段会被静默丢弃。
+         *
+         * `inputModalities` 之前就漏在这里：`fetchPeerModels` 明明取到了
+         * 「text,image」，经 `writePeers` → `normalizePeer` 落盘时被删掉，于是
+         * 接收方永远只当它是纯文本模型，发图报「该模型不支持图片」。
+         */
+        ...(Array.isArray(model.inputModalities)
+          ? { inputModalities: model.inputModalities.filter((entry) => typeof entry === 'string') }
+          : {}),
       }))
     : []
 
@@ -155,6 +165,16 @@ export async function fetchPeerModels(peer, fetchImpl = fetch) {
         ...(typeof row.context_window === 'number' ? { contextWindow: row.context_window } : {}),
         ...(typeof row.max_output_tokens === 'number' ? { maxTokens: row.max_output_tokens } : {}),
         ...(Array.isArray(row.reasoning_efforts) ? { reasoningEfforts: row.reasoning_efforts.filter((e) => typeof e === 'string') } : {}),
+        /*
+         * 输入模态必须一起存下来。
+         *
+         * 上游支持图片的模型，网关在 `/v1/models` 里报 `input_modalities:
+         * ['text','image']`。不保存的话接收方只能按「只收文本」处理，用户拿
+         * 支持图片的模型发图就会被告知「该模型不支持图片」——能力被中间层丢了。
+         */
+        ...(Array.isArray(row.input_modalities)
+          ? { inputModalities: row.input_modalities.filter((m) => typeof m === 'string') }
+          : {}),
       })),
     }
   } catch (error) {

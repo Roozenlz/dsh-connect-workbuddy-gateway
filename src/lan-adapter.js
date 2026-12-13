@@ -144,6 +144,13 @@ export function createLanAdapter({ getPeers, logger }) {
             provider,
             id: encodeModelId(peer.id, model.id),
             name: model.displayName ?? model.id,
+            /*
+             * 模态也要在清单里带上：选择器据此决定要不要显示「可发图」，
+             * 缺失或被简化成纯文本会让用户以为这个模型不能收图片。
+             */
+            ...(Array.isArray(model.inputModalities) && model.inputModalities.length > 0
+              ? { inputModalities: model.inputModalities.filter((entry) => typeof entry === 'string') }
+              : {}),
           })
         }
       }
@@ -158,16 +165,34 @@ export function createLanAdapter({ getPeers, logger }) {
       }
       const { meta } = found
       const efforts = Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts : []
+      /*
+       * 输入模态必须照搬上游。
+       *
+       * 之前硬编码成 `['text']`，于是上游支持图片的模型在局域网里被 DSH 判成
+       * 「不支持图片」，发图直接报错 —— 能力被中间层阉割了。上游没报模态时
+       * 才退到纯文本。
+       */
+      const modalities = Array.isArray(meta.inputModalities) && meta.inputModalities.length > 0
+        ? meta.inputModalities.filter((entry) => typeof entry === 'string')
+        : ['text']
       return {
         provider,
         id: model,
         name: meta.displayName ?? meta.id,
         context: { contextWindow: typeof meta.contextWindow === 'number' ? meta.contextWindow : 128000 },
         ...(typeof meta.maxTokens === 'number' ? { defaultMaxTokens: meta.maxTokens } : {}),
-        inputModalities: ['text'],
+        inputModalities: modalities,
         ...(efforts.length === 0
           ? {}
-          : { reasoning: { efforts: efforts.map((effort) => ({ id: effort, name: effort })) } }),
+          : {
+            reasoning: {
+              efforts: efforts.map((effort) => ({ id: effort, name: effortName(effort) })),
+              /* 不给默认档位的话，选择器只列档位却不会采用任何一个。 */
+              defaultEffort: efforts.includes(meta.defaultEffort)
+                ? meta.defaultEffort
+                : efforts.includes('high') ? 'high' : efforts[0],
+            },
+          }),
       }
     },
 
@@ -300,6 +325,26 @@ export function createLanAdapter({ getPeers, logger }) {
   }
 
   return adapter
+}
+
+/**
+ * 把上游的档位标识变成选择器上显示的名字。
+ *
+ * 上游给的是 `low` / `medium` / `xhigh` 这类标识；直接当显示名会让界面出现
+ * 一串英文小写，用户看不出档位高低。
+ *
+ * @param id 档位标识
+ */
+function effortName(id) {
+  const known = {
+    minimal: '最低',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '很高',
+    max: '最高',
+  }
+  return known[id] ?? id
 }
 
 /**

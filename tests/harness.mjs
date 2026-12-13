@@ -1982,6 +1982,65 @@ console.log('\n== DSH 0.3.0 的 assistant 消息形状 ==')
   check('顺序正确', newShape.messages.map((m) => m.role).join(',') === 'system,user,assistant,user', newShape.messages.map((m) => m.role).join(','))
 }
 
+console.log('\n== 模型能力必须完整继承给局域网 ==')
+{
+  /*
+   * 用户报的两个问题：
+   *   1. 上游支持图片的模型在局域网里报「该模型不支持图片」
+   *   2. 推理档位无法调整
+   *
+   * 原因是中间层把能力丢了：fetchPeerModels 没保存 input_modalities，
+   * resolveModel 又把 inputModalities 硬编码成 ['text']。
+   */
+  const { createLanAdapter } = await import('../src/lan-adapter.js')
+
+  const richModel = {
+    id: 'vision-m1',
+    displayName: 'Vision M1',
+    contextWindow: 200000,
+    maxTokens: 8000,
+    reasoningEfforts: ['low', 'medium', 'high'],
+    inputModalities: ['text', 'image'],
+  }
+  const peers = [{ id: 'p1', baseUrl: 'http://127.0.0.1:1', secret: 's', models: [richModel] }]
+  const adapter = createLanAdapter({ getPeers: () => peers, logger: console })
+
+  const resolved = await adapter.resolveModel('workbuddy-lan', 'p1/vision-m1')
+  check('图片能力被继承', JSON.stringify(resolved.inputModalities) === '["text","image"]', JSON.stringify(resolved.inputModalities))
+  check('推理档位全部继承', resolved.reasoning?.efforts?.length === 3, JSON.stringify(resolved.reasoning?.efforts?.map((e) => e.id)))
+  check('默认档位已给出', typeof resolved.reasoning?.defaultEffort === 'string', String(resolved.reasoning?.defaultEffort))
+  check('上下文窗口继承', resolved.context?.contextWindow === 200000, String(resolved.context?.contextWindow))
+
+  /* 清单里也要带模态，否则选择器不知道能发图。 */
+  const listed = await adapter.listModels('workbuddy-lan')
+  check('清单带模态', JSON.stringify(listed[0]?.inputModalities) === '["text","image"]', JSON.stringify(listed[0]?.inputModalities))
+
+  /* 上游没报模态时才退到纯文本。 */
+  const plainPeers = [{ id: 'p2', baseUrl: 'http://127.0.0.1:1', secret: 's', models: [{ id: 'text-m', contextWindow: 1000 }] }]
+  const plain = createLanAdapter({ getPeers: () => plainPeers, logger: console })
+  const plainResolved = await plain.resolveModel('workbuddy-lan', 'p2/text-m')
+  check('无模态时退到纯文本', JSON.stringify(plainResolved.inputModalities) === '["text"]', JSON.stringify(plainResolved.inputModalities))
+  check('无档位时不给 reasoning', plainResolved.reasoning === undefined, JSON.stringify(plainResolved.reasoning))
+
+  /*
+   * 落盘白名单：normalizePeers 会丢弃不认识的字段。
+   *
+   * 这是真正让能力丢失的地方 —— fetchPeerModels 取到了 inputModalities，
+   * 但 writePeers → normalizePeer 落盘时把它删了，读回来就没有。
+   */
+  const { normalizePeers } = await import('../src/peers.js')
+  const normalized = normalizePeers([{
+    id: 'p3',
+    baseUrl: 'http://127.0.0.1:9',
+    secret: 's',
+    models: [{ id: 'vm', inputModalities: ['text', 'image'], reasoningEfforts: ['low', 'high'], contextWindow: 5000 }],
+  }])
+  const kept = normalized[0]?.models?.[0]
+  check('落盘保留 inputModalities', JSON.stringify(kept?.inputModalities) === '["text","image"]', JSON.stringify(kept?.inputModalities))
+  check('落盘保留 reasoningEfforts', JSON.stringify(kept?.reasoningEfforts) === '["low","high"]', JSON.stringify(kept?.reasoningEfforts))
+  check('落盘保留 contextWindow', kept?.contextWindow === 5000, String(kept?.contextWindow))
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {
