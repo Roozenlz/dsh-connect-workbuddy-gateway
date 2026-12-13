@@ -418,6 +418,16 @@ function parseSseLine(line) {
 }
 
 /**
+ * 测试用入口：单个 Chat chunk → StreamChunk。
+ * 生产代码不走它；单独导出是为了直接测 usage 的互斥计数，不必起 HTTP server。
+ * @param event 上游 SSE 解析后的事件
+ * @param state 流状态
+ */
+export function chunksOfForTest(event, state) {
+  return chunksOf(event, state)
+}
+
+/**
  * 一个 Chat chunk → 若干 `StreamChunk`。
  *
  * `state` 记录当前开着的 block：正文、思考、以及每个工具调用各自的 block index。
@@ -473,14 +483,38 @@ function* chunksOf(event, state) {
     }
   }
 
-  /* usage 只在最后一个 chunk 出现（带 stream_options.include_usage 时）。 */
+  /*
+   * usage 只在最后一个 chunk 出现（带 stream_options.include_usage 时）。
+   *
+   * **DSH 0.3.0 要求计数互斥（DISJOINT）**：
+   *
+   *   inputTokens 只算「未缓存」的输入；命中的缓存要单独放进
+   *   cacheReadTokens / cacheWriteTokens。上游 OpenAI 风格的
+   *   `prompt_tokens` 是**包含缓存的总输入**，直接当 inputTokens 上报会让
+   *   DSH 把每次对话的全部历史都当成新输入 —— 缓存命中显示 0%、上下文用量
+   *   涨了又跌、最终卡在一个很低的值。
+   *
+   * 所以这里把 cached_tokens 从 prompt_tokens 里减掉，再单独上报。
+   */
   if (event?.usage !== undefined && event.usage !== null) {
+    const rawInput = Number(event.usage.prompt_tokens ?? 0)
+    const cached = Number(event.usage.prompt_tokens_details?.cached_tokens ?? 0)
+    /* 缓存数不可能超过总输入，越界时按 0 处理，避免出现负数。 */
+    const cacheRead = cached > 0 && cached <= rawInput ? cached : 0
+    const uncachedInput = rawInput - cacheRead
+    const output = Number(event.usage.completion_tokens ?? 0)
+    const reasoning = Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)
+
     yield {
       type: 'usage',
       usage: {
-        inputTokens: Number(event.usage.prompt_tokens ?? 0),
-        outputTokens: Number(event.usage.completion_tokens ?? 0),
-        ...(event.usage.total_tokens === undefined ? {} : { totalTokens: event.usage.total_tokens }),
+        inputTokens: uncachedInput,
+        outputTokens: output,
+        ...(event.usage.total_tokens === undefined
+          ? {}
+          : { totalTokens: Number(event.usage.total_tokens) }),
+        ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+        ...(reasoning > 0 ? { reasoningTokens: reasoning } : {}),
       },
     }
   }
