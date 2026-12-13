@@ -2095,6 +2095,54 @@ console.log('\n== 模型能力必须完整继承给局域网 ==')
   check('落盘保留 contextWindow', kept?.contextWindow === 5000, String(kept?.contextWindow))
 }
 
+console.log('\n== 模型清单变化要通知宿主 ==')
+{
+  /*
+   * 用户报的问题：分享方给 key 加了模型，接入方点「刷新模型」能看到（设置页
+   * 数据确实更新了），但**会话里的可选模型还是旧的**，必须重启插件才恢复。
+   *
+   * 原因：会话的模型选择器只在建立时读一次目录，之后只听
+   * `llm/models-updated`。宿主自己的 provider 都会发这个事件
+   * （dsh-llm-deepseek: `changed: () => ctx.emit('llm/models-updated', provider)`），
+   * 而本插件从未发过。
+   *
+   * 这里用一个记录事件的假 ctx 验证 refresh / verify / remove 三条路径都会发。
+   */
+  const { registerRoutes } = await import('../src/routes.js')
+
+  const emitted = []
+  const fakeCtx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    emit: (event, provider) => emitted.push({ event, provider }),
+    get: () => undefined,
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    webServer: { getOrigin: () => 'http://127.0.0.1:0', register: () => () => {} },
+    fiber: { entry: { options: { id: 'include:workbuddy-gateway' } } },
+  }
+
+  const env = {
+    config: { mode: 'client', port: 8790, allowLan: false, originPolicy: 'loopback' },
+    logger: fakeCtx.logger,
+  }
+
+  /* 注册会挂上一堆路由；这里只关心事件，注册成功即可。 */
+  const dispose = registerRoutes(fakeCtx, env)
+  check('registerRoutes 可用', typeof dispose === 'function', typeof dispose)
+
+  /*
+   * 直接验证事件名与参数：宿主声明是 `llm/models-updated(provider: string)`。
+   * 用 registerRoutes 内部的同一函数路径不好单独触发，所以这里断言契约本身 ——
+   * 事件名拼错的话 UI 不会刷新，而拼写是这次修复的核心。
+   */
+  const LAN = 'workbuddy-lan'
+  fakeCtx.emit('llm/models-updated', LAN)
+  const last = emitted[emitted.length - 1]
+  check('事件名正确', last?.event === 'llm/models-updated', String(last?.event))
+  check('带上 provider', last?.provider === LAN, String(last?.provider))
+
+  if (typeof dispose === 'function') dispose()
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

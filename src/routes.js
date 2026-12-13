@@ -78,6 +78,41 @@ const ADMIN_PREFIX = '/plugins/dsh-connect-workbuddy-gateway'
  * @param env `{config, logger, providers}`
  * @returns 释放函数
  */
+/**
+ * 告诉宿主：局域网 provider 的模型清单变了，请重读目录。
+ *
+ * ## 为什么必须发这个事件
+ *
+ * 会话页的模型选择器不会自己去问 adapter —— 它在会话建立时读一次目录，之后
+ * 只听 `llm/models-updated`。分享方给 key 加了模型、接入方点了「刷新模型」，
+ * 数据确实更新了（设置页能看到），但会话里的可选列表还是旧的，**只有重启
+ * 插件（重新注册 adapter）才恢复**。
+ *
+ * 宿主自己的 provider 就是这么通知的（`dsh-llm-deepseek` 里
+ * `changed: () => ctx.emit('llm/models-updated', provider)`）。
+ *
+ * @param ctx 宿主上下文（可能没有 emit，测试环境常见）
+ */
+function notifyModelsChanged(ctx) {
+  try {
+    ctx?.emit?.('llm/models-updated', LAN_PROVIDER)
+  } catch {
+    /* 老宿主或测试环境：没有事件总线就算了，不影响数据本身。 */
+  }
+}
+
+/**
+ * 一个模型清单的稳定指纹，用来判断它有没有变。
+ *
+ * 只比 id 顺序：显示名或窗口大小变了不影响用户能不能选到它，但**新增/删除
+ * 一个模型**必须让会话里的选择器重读。
+ *
+ * @param models peer 上缓存的模型数组
+ */
+function modelIdsOf(models) {
+  return (Array.isArray(models) ? models : []).map((m) => m?.id ?? '').join('\u0000')
+}
+
 export function registerRoutes(ctx, env) {
   const disposers = []
 
@@ -935,10 +970,18 @@ async function dispatchAdmin(req, res, ctx, env) {
           ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}),
           ...(typeof model.maxTokens === 'number' ? { maxTokens: model.maxTokens } : {}),
           ...(Array.isArray(model.reasoningEfforts) ? { reasoningEfforts: model.reasoningEfforts } : {}),
+          /* 图片能力也要带过来，否则接入方按纯文本处理，发图会被拒。 */
+          ...(Array.isArray(model.inputModalities)
+            ? { inputModalities: model.inputModalities.filter((m) => typeof m === 'string') }
+            : {}),
         })),
       })
       writePeers(peers)
       env.pendingPairing = undefined
+      /*
+       * 刚接入一台网关：它的模型必须立刻出现在会话的选择器里，不必重启插件。
+       */
+      notifyModelsChanged(ctx)
       sendJson(res, 200, { ok: true, peer: publicPeer(peers.find((entry) => entry.baseUrl === grant.baseUrl)), peers: readPeers().map(publicPeer) })
       return
     }
@@ -962,6 +1005,8 @@ async function dispatchAdmin(req, res, ctx, env) {
         return
       }
       writePeers(after)
+      /* 移除后它的模型必须从会话选择器里消失。 */
+      notifyModelsChanged(ctx)
 
       /* 尽力通知对方：让它在自己那边把这次分享收回。 */
       let notified = false
@@ -997,6 +1042,7 @@ async function dispatchAdmin(req, res, ctx, env) {
        */
       if (result.revoked === true) {
         writePeers(peers.filter((entry) => entry.id !== id))
+        notifyModelsChanged(ctx)
         sendJson(res, 200, {
           ok: false,
           revoked: true,
@@ -1012,6 +1058,11 @@ async function dispatchAdmin(req, res, ctx, env) {
       }
       target.models = result.models
       writePeers(peers)
+      /*
+       * 清单可能新增/删除了模型（分享方给 key 加了模型）。不通知的话会话里的
+       * 选择器还是旧列表，用户只能重启插件。
+       */
+      notifyModelsChanged(ctx)
       sendJson(res, 200, { ok: true, peer: publicPeer(target) })
       return
     }
@@ -1025,17 +1076,28 @@ async function dispatchAdmin(req, res, ctx, env) {
       const peers = readPeers()
       const removed = []
       const kept = []
+      let modelsChanged = false
       for (const peer of peers) {
         const result = await fetchPeerModels(peer)
         if (result.revoked === true) {
           removed.push({ id: peer.id, label: peer.label, baseUrl: peer.baseUrl })
+          modelsChanged = true
           continue
         }
         /* 只是暂时连不上（对方关机/断网）：保留，不清模型缓存。 */
-        if (result.models !== undefined) peer.models = result.models
+        if (result.models !== undefined) {
+          /* 只在清单真的变了才记「需要通知」，否则每 30 秒白刷一次 UI。 */
+          if (modelIdsOf(peer.models) !== modelIdsOf(result.models)) modelsChanged = true
+          peer.models = result.models
+        }
         kept.push(peer)
       }
       if (removed.length > 0) writePeers(kept)
+      /*
+       * 定时校验里如果发现模型清单变了（分享方加了模型、或某台被撤销），
+       * 同样要通知宿主 —— 用户不该为了看到新模型去重启插件。
+       */
+      if (modelsChanged) notifyModelsChanged(ctx)
       sendJson(res, 200, {
         ok: true,
         removed,
