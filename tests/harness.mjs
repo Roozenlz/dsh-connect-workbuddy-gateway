@@ -1945,6 +1945,43 @@ console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
   check('异常缓存数不报缓存', invalid?.cacheReadTokens === undefined, JSON.stringify(invalid))
 }
 
+console.log('\n== DSH 0.3.0 的 assistant 消息形状 ==')
+{
+  /*
+   * 真实故障：共享模型每轮 prompt_tokens 只有几十，而系统提示词有 23k。
+   *
+   * 0.3.0 把 assistant 消息正文放在 `message.text`，`content` 是块数组或空。
+   * 之前只读 `content` 的文本块，历史回复整段丢失 —— 上游每次只看到系统
+   * 提示词 + 当前问题，所以上下文用量一直很低。本地模型没这个问题。
+   */
+  const { buildChatRequest } = await import('../src/lan-adapter.js')
+
+  const build = (assistant) => buildChatRequest('m1', {
+    model: 'm1',
+    system: '系统提示词',
+    messages: [
+      { role: 'user', content: '第一轮' },
+      assistant,
+      { role: 'user', content: '第二轮' },
+    ],
+  })
+
+  const oldShape = build({ role: 'assistant', content: [{ type: 'text', text: '历史回答' }] })
+  check('content 文本块仍支持', oldShape.messages.find((m) => m.role === 'assistant')?.content === '历史回答', JSON.stringify(oldShape.messages))
+
+  /* 0.3.0 的形状：正文在 message.text。 */
+  const newShape = build({ role: 'assistant', text: '历史回答', content: [] })
+  check('message.text 被读取', newShape.messages.find((m) => m.role === 'assistant')?.content === '历史回答', JSON.stringify(newShape.messages))
+
+  /* 字符串 content 也要支持。 */
+  const stringShape = build({ role: 'assistant', content: '历史回答' })
+  check('字符串 content 被读取', stringShape.messages.find((m) => m.role === 'assistant')?.content === '历史回答')
+
+  /* 三条消息都在，顺序不乱。 */
+  check('历史保持三条', newShape.messages.length === 4, String(newShape.messages.length))
+  check('顺序正确', newShape.messages.map((m) => m.role).join(',') === 'system,user,assistant,user', newShape.messages.map((m) => m.role).join(','))
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

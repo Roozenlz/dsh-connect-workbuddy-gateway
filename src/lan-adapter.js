@@ -340,7 +340,13 @@ export function buildChatRequest(modelId, options) {
       continue
     }
     if (message.role === 'assistant') {
-      const text = textOfBlocks(message.content)
+      /*
+       * DSH 0.3.0 的 assistant 消息文本可能在 `message.text`，也可能在
+       * `message.content` 的文本块里。两个都取 —— 只看 content 的话，历史回复
+       * 会整段丢失，上游每次只看到「系统提示词 + 当前问题」，prompt_tokens
+       * 永远只有几十，上下文条也一直很低（本地模型没这个问题）。
+       */
+      const text = textOfMessage(message)
       const calls = []
       for (const block of Array.isArray(message.content) ? message.content : []) {
         if (block?.type !== 'tool-call') continue
@@ -357,7 +363,10 @@ export function buildChatRequest(modelId, options) {
       })
       continue
     }
-    messages.push({ role: message.role === 'developer' ? 'system' : 'user', content: textOfBlocks(message.content) })
+    messages.push({
+      role: message.role === 'developer' ? 'system' : 'user',
+      content: textOfMessage(message),
+    })
   }
 
   return {
@@ -382,6 +391,37 @@ export function buildChatRequest(modelId, options) {
 }
 
 /** 取一段 content 里的纯文本（图片/文件在远端无法投影，丢掉）。 */
+/**
+ * 从一条宿主消息里取文本，兼容 DSH 不同版本的消息形状。
+ *
+ * DSH 0.3.0 的 assistant 消息把文本放在 `message.text`（`content` 是块的数组，
+ * 或干脆为空）。只看 `content` 会让整段历史回复丢失 —— 这正是「共享模型每次
+ * prompt_tokens 只有几十、上下文条一直很低」的原因，而本地 adapter 用 pi-ai
+ * 自己的形状所以不受影响。
+ *
+ * @param message 宿主消息
+ */
+function textOfMessage(message) {
+  if (message === null || typeof message !== 'object') return ''
+  /* 优先 message.text：0.3.0 的 assistant 消息用它承载正文。 */
+  if (typeof message.text === 'string' && message.text !== '') return message.text
+  const fromBlocks = textOfBlocks(message.content)
+  if (fromBlocks !== '') return fromBlocks
+  /*
+   * 有些版本把正文放在 content 块的 `text` 之外（比如 `value`），一并兜住。
+   * 只取字符串，避免把工具参数之类的结构塞进消息正文。
+   */
+  if (Array.isArray(message.content)) {
+    const parts = []
+    for (const block of message.content) {
+      if (typeof block === 'string') parts.push(block)
+      else if (block !== null && typeof block === 'object' && typeof block.value === 'string') parts.push(block.value)
+    }
+    return parts.join('\n')
+  }
+  return ''
+}
+
 function textOfBlocks(content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
