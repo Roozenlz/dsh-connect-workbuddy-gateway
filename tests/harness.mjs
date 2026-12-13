@@ -1875,6 +1875,18 @@ console.log('\n== block-end 必须携带完整文本（DSH 0.3.0）==')
   check('正文 delta 仍逐字输出', chunks.filter((c) => c.type === 'text-delta').length === bodyText.length)
   check('usage 正常', chunks.find((c) => c.type === 'usage')?.usage?.inputTokens === 3)
   check('finish 是 stop', chunks.find((c) => c.type === 'finish')?.reason?.kind === 'stop')
+
+  /*
+   * 顺序必须是 block-end → usage → finish。
+   * 若 usage 在 block-end 之前，DSH 0.3.0 会先结算上下文量、随后 block 冻结
+   * 又重算，UI 表现为「一会儿高一会儿低」。
+   */
+  const order = chunks.map((c) => c.type)
+  const atBlockEnd = order.lastIndexOf('block-end')
+  const atUsage = order.indexOf('usage')
+  const atFinish = order.indexOf('finish')
+  check('usage 在 block-end 之后', atUsage > atBlockEnd, `block-end@${atBlockEnd} usage@${atUsage}`)
+  check('finish 在 usage 之后', atFinish > atUsage, `usage@${atUsage} finish@${atFinish}`)
 }
 
 console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
@@ -1893,6 +1905,9 @@ console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
   const state = () => ({ index: 0, textIndex: -1, reasoningIndex: -1, text: '', reasoningText: '', tools: new Map() })
 
   /* 典型场景：总输入 1000，其中缓存 800，新输入 200。 */
+  /* chunksOf 产出的是内部 __usage；真正的 usage 由 stream 收尾时发出。 */
+  const pending = (list) => list.find((c) => c.type === '__usage' || c.type === 'usage')?.usage
+
   let chunks = []
   for (const chunk of chunksOfForTest({
     usage: {
@@ -1904,7 +1919,7 @@ console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
     },
   }, state())) chunks.push(chunk)
 
-  const usage = chunks.find((c) => c.type === 'usage')?.usage
+  const usage = pending(chunks)
   check('未缓存输入 = 总量 - 缓存', usage?.inputTokens === 200, JSON.stringify(usage))
   check('缓存单独上报', usage?.cacheReadTokens === 800, JSON.stringify(usage))
   check('输出不变', usage?.outputTokens === 50, JSON.stringify(usage))
@@ -1916,7 +1931,7 @@ console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
   for (const chunk of chunksOfForTest({
     usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
   }, state())) chunks.push(chunk)
-  const plain = chunks.find((c) => c.type === 'usage')?.usage
+  const plain = pending(chunks)
   check('无缓存时全额计入 input', plain?.inputTokens === 30, JSON.stringify(plain))
   check('无缓存时不报缓存字段', plain?.cacheReadTokens === undefined, JSON.stringify(plain))
 
@@ -1925,7 +1940,7 @@ console.log('\n== usage 必须遵循 DSH 0.3.0 的互斥计数 ==')
   for (const chunk of chunksOfForTest({
     usage: { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 99 } },
   }, state())) chunks.push(chunk)
-  const invalid = chunks.find((c) => c.type === 'usage')?.usage
+  const invalid = pending(chunks)
   check('异常缓存数不产生负 input', invalid?.inputTokens === 10, JSON.stringify(invalid))
   check('异常缓存数不报缓存', invalid?.cacheReadTokens === undefined, JSON.stringify(invalid))
 }

@@ -251,10 +251,26 @@ export function createLanAdapter({ getPeers, logger }) {
       text: '',
       reasoningText: '',
       tools: new Map(),
+      /*
+       * usage 先暂存，等所有 block-end 之后再发。
+       *
+       * OpenAI 兼容源把 usage 放在最后一个 SSE 帧，而 DSH 0.3.0 把 block-end
+       * 当作权威内容并会冻结 block。若 usage 先到、block-end 后到，UI 会在
+       * usage 到达时先结算一次上下文量，随后 block 状态变化又让它掉回去 ——
+       * 这正是「流式中一会儿高一会儿低、最终很低」的形状。
+       */
+      pendingUsage: undefined,
     }
     try {
       for await (const event of readChatSse(response.body)) {
-        for (const chunk of chunksOf(event, state)) yield chunk
+        for (const chunk of chunksOf(event, state)) {
+          /*
+           * `__usage` 是内部标记：上游的 usage 帧总是先于我们自己的 block-end
+           * 到达。先存着，等所有 block 关闭后再以真正的 `usage` 类型发出。
+           */
+          if (chunk.type === '__usage') state.pendingUsage = chunk.usage
+          else yield chunk
+        }
       }
     } catch (error) {
       if (options.signal?.aborted === true) {
@@ -266,12 +282,20 @@ export function createLanAdapter({ getPeers, logger }) {
     }
 
     /*
-     * 收尾：把还没关的 block 关掉。
+     * 收尾顺序很关键：
      *
-     * DSH 依赖 `block-end` 才能把工具调用交给执行层；漏掉它，模型「调了工具」
-     * 但会话里什么都没发生。
+     *   block-end → usage → finish
+     *
+     * DSH 0.3.0 把 block-end 当作权威内容并冻结 block。若 usage 先到、block-end
+     * 后到，UI 会在 usage 到达时先结算一次上下文量，block 冻结后又重算 ——
+     * 表现为「一会儿高一会儿低，最终很低」。先关 block 再给 usage 就没有
+     * 后续状态变化了。
      */
     for (const chunk of closeBlocks(state)) yield chunk
+    if (state.pendingUsage !== undefined) {
+      yield { type: 'usage', usage: state.pendingUsage }
+      state.pendingUsage = undefined
+    }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 
@@ -506,7 +530,7 @@ function* chunksOf(event, state) {
     const reasoning = Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)
 
     yield {
-      type: 'usage',
+      type: '__usage',
       usage: {
         inputTokens: uncachedInput,
         outputTokens: output,
