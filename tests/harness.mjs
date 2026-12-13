@@ -1669,10 +1669,22 @@ console.log('\n== 接收方 adapter 必须提供宿主会调的每个方法 ==')
   const peers = [{ id: 'p1', baseUrl: 'http://127.0.0.1:1', secret: 's', models: [{ id: 'm1', displayName: 'M1', contextWindow: 1000 }] }]
   const adapter = createLanAdapter({ getPeers: () => peers, logger: console })
 
-  /* 宿主声明的八个方法，一个不能少 —— 少哪个都会在运行时某个时刻炸。 */
-  for (const name of ['providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget', 'listModels', 'resolveModel', 'prepareCall', 'stream']) {
+  /* 宿主声明的九个方法，一个不能少 —— 少哪个都会在运行时某个时刻炸。 */
+  for (const name of [
+    'providerInfo', 'providerRetryPolicy', 'imageRequestPricing', 'imageRequestTarget',
+    'listModels', 'isModelInCatalog', 'resolveModel', 'prepareCall', 'stream',
+  ]) {
     check(`有 ${name}`, typeof adapter[name] === 'function', typeof adapter[name])
   }
+
+  /* 0.3.0 的 ImageRequestTarget 新字段。 */
+  const target = adapter.imageRequestTarget('workbuddy-lan', 'p1/m1', { width: 100, height: 80, bytes: 500 })
+  check('imageRequestTarget 带 maxImageBytes', typeof target.maxImageBytes === 'number', JSON.stringify(target))
+  check('imageRequestTarget 带 imageTargetBytes', typeof target.imageTargetBytes === 'number', JSON.stringify(target))
+
+  /* 0.3.0 的 catalog 成员判断。 */
+  check('isModelInCatalog 认已有的模型', (await adapter.isModelInCatalog('workbuddy-lan', 'p1/m1')) === true)
+  check('isModelInCatalog 拒绝未知模型', (await adapter.isModelInCatalog('workbuddy-lan', 'p1/nope')) === false)
 
   /* prepareCall 必须真的能跑通，并交出可用的 stream。 */
   const prepared = await adapter.prepareCall('workbuddy-lan', 'p1/m1')
@@ -1809,6 +1821,60 @@ console.log('\n== pendingPairing 必须带 nonce ==')
   } else {
     check('pendingPairing 带 nonce', typeof state.body.pendingPairing.nonce === 'string' && state.body.pendingPairing.nonce !== '', JSON.stringify(state.body.pendingPairing))
   }
+}
+
+console.log('\n== block-end 必须携带完整文本（DSH 0.3.0）==')
+{
+  /*
+   * 真实故障：从 0.2.2-rc.5 升到 0.3.0-rc.1 后，流式逐字打印正常，但输出完
+   * 整条消息连同思考记录一起消失。
+   *
+   * DSH 0.3.0 的 assembler.ts 写着：
+   *   Set by `block-end` — authoritative, and freezes the partial.
+   * 即 block-end.block 是权威最终内容，覆盖先前累积的 delta。之前这里发空串，
+   * 于是 0.3.0 把整段回答覆盖为空。
+   */
+  const { createLanAdapter } = await import('../src/lan-adapter.js')
+
+  const bodyText = '这是一段完整的最终回答'
+  const bodyReasoning = '这是思考过程'
+
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/v1/chat/completions')) { res.writeHead(404); res.end(); return }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    const send = (o) => res.write(`data: ${JSON.stringify(o)}\n\n`)
+    /* 逐字发正文与思考，模拟上游真实的 delta 流。 */
+    for (const ch of bodyReasoning) send({ choices: [{ delta: { reasoning_content: ch } }] })
+    for (const ch of bodyText) send({ choices: [{ delta: { content: ch } }] })
+    send({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 5 } })
+    res.write('data: [DONE]\n\n')
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+
+  const peers = [{
+    id: 'p1',
+    baseUrl: `http://127.0.0.1:${port}`,
+    secret: 's',
+    models: [{ id: 'm1', displayName: 'M1', contextWindow: 1000 }],
+  }]
+  const adapter = createLanAdapter({ getPeers: () => peers, logger: console })
+
+  const chunks = []
+  for await (const chunk of adapter.stream({ model: 'p1/m1', messages: [{ role: 'user', content: 'hi' }] })) {
+    chunks.push(chunk)
+  }
+  await new Promise((resolve) => server.close(resolve))
+
+  const textEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'text')
+  const reasoningEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning')
+
+  check('正文 block-end 带完整文本', textEnd?.block?.text === bodyText, JSON.stringify(textEnd?.block?.text))
+  check('思考 block-end 带完整文本', reasoningEnd?.block?.text === bodyReasoning, JSON.stringify(reasoningEnd?.block?.text))
+  check('正文 delta 仍逐字输出', chunks.filter((c) => c.type === 'text-delta').length === bodyText.length)
+  check('usage 正常', chunks.find((c) => c.type === 'usage')?.usage?.inputTokens === 3)
+  check('finish 是 stop', chunks.find((c) => c.type === 'finish')?.reason?.kind === 'stop')
 }
 
 console.log('\n== OpenAI Chat 流式 + 工具 ==')

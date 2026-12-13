@@ -113,12 +113,20 @@ export function createLanAdapter({ getPeers, logger }) {
       return undefined
     },
 
-    /** 同上：给一个不放大图片的兜底尺寸。 */
+    /**
+     * 同上：给一个不放大图片的兜底尺寸。
+     *
+     * DSH 0.3.0 把 ImageRequestTarget 的字段从 `maxBytes` 改成了
+     * `maxImageBytes` + `imageTargetBytes`。两个版本都带上，避免旧宿主读不到。
+     */
     imageRequestTarget(_provider, _model, image) {
+      const bytes = image?.bytes ?? 0
       return {
         width: image?.width ?? 0,
         height: image?.height ?? 0,
-        maxBytes: image?.bytes ?? 0,
+        maxBytes: bytes,
+        maxImageBytes: bytes,
+        imageTargetBytes: bytes,
       }
     },
 
@@ -161,6 +169,17 @@ export function createLanAdapter({ getPeers, logger }) {
           ? {}
           : { reasoning: { efforts: efforts.map((effort) => ({ id: effort, name: effort })) } }),
       }
+    },
+
+    /**
+     * DSH 0.3.0 新增：Catalog 驱动的入口用它决定能否选中/提交模型。
+     *
+     * 不实现的话宿主可能报 `isModelInCatalog is not a function` —— 和之前
+     * `prepareCall` 缺失是同一类问题。用 listModels 的结果判断，保证两边一致。
+     */
+    async isModelInCatalog(provider, model) {
+      const models = await this.listModels(provider)
+      return models.some((entry) => entry.id === model)
     },
 
     /**
@@ -224,7 +243,15 @@ export function createLanAdapter({ getPeers, logger }) {
       return
     }
 
-    const state = { index: 0, textIndex: -1, reasoningIndex: -1, tools: new Map() }
+    const state = {
+      index: 0,
+      textIndex: -1,
+      reasoningIndex: -1,
+      /* block-end 的权威内容就是这两个累加值，必须在这里初始化。 */
+      text: '',
+      reasoningText: '',
+      tools: new Map(),
+    }
     try {
       for await (const event of readChatSse(response.body)) {
         for (const chunk of chunksOf(event, state)) yield chunk
@@ -407,6 +434,8 @@ function* chunksOf(event, state) {
       state.index += 1
       yield { type: 'block-start', index: state.reasoningIndex, blockType: 'reasoning' }
     }
+    /* DSH 0.3.0 起 block-end.block 是权威内容，必须累积完整文本。 */
+    state.reasoningText += delta.reasoning_content
     yield { type: 'reasoning-delta', index: state.reasoningIndex, text: delta.reasoning_content }
   }
 
@@ -416,6 +445,8 @@ function* chunksOf(event, state) {
       state.index += 1
       yield { type: 'block-start', index: state.textIndex, blockType: 'text' }
     }
+    /* 同上：block-end 要用完整正文，不能发空串。 */
+    state.text += delta.content
     yield { type: 'text-delta', index: state.textIndex, text: delta.content }
   }
 
@@ -456,15 +487,38 @@ function* chunksOf(event, state) {
   return
 }
 
-/** 收尾：先关正文/思考，再把每个工具调用整块交出去。 */
+/**
+ * 收尾：先关正文/思考，再把每个工具调用整块交出去。
+ *
+ * ## 为什么 block-end 必须带完整文本
+ *
+ * DSH 0.3.0 的 `@deepseek-ai/dsh-llm/src/assembler.ts` 明确写着：
+ *
+ *   Set by `block-end` — authoritative, and freezes the partial.
+ *
+ * 也就是说 block-end.block 是这块内容的**权威最终值**，会覆盖先前累积的 delta。
+ * 之前这里发的是 `{type:'text', text:''}`，在 0.2.2 上 UI 靠 delta 显示看不出问题，
+ * 升到 0.3.0 后权威空值把整段回答覆盖成空 —— 流式逐字正常、输出完却整条消息
+ * 连同思考记录一起消失。
+ */
 function* closeBlocks(state) {
   if (state.reasoningIndex >= 0) {
-    yield { type: 'block-end', index: state.reasoningIndex, block: { type: 'reasoning', text: '' } }
+    yield {
+      type: 'block-end',
+      index: state.reasoningIndex,
+      block: { type: 'reasoning', text: state.reasoningText },
+    }
     state.reasoningIndex = -1
+    state.reasoningText = ''
   }
   if (state.textIndex >= 0) {
-    yield { type: 'block-end', index: state.textIndex, block: { type: 'text', text: '' } }
+    yield {
+      type: 'block-end',
+      index: state.textIndex,
+      block: { type: 'text', text: state.text },
+    }
     state.textIndex = -1
+    state.text = ''
   }
   for (const entry of state.tools.values()) {
     /* 参数不合法时给 `{}`：交给 DSH 的工具层去报错，比在这里丢掉整个调用好。 */
