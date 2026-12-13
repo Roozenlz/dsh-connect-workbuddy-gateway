@@ -2143,6 +2143,42 @@ console.log('\n== 模型清单变化要通知宿主 ==')
   if (typeof dispose === 'function') dispose()
 }
 
+console.log('\n== 同名模型要能区分区域 ==')
+{
+  /*
+   * 用户报的问题：网关给同一模型的两个区域发**完全相同的 display_name**，
+   * 只有 id 带 `@cn` / `@intl`。会话选择器里因此出现两条一模一样的
+   * 「Hy4 flash · x0.00」，选的是哪个区域无从判断 —— 而它们的账号、计费和
+   * 可用性都可能不同。
+   */
+  const { createLanAdapter } = await import('../src/lan-adapter.js')
+
+  const peers = [{
+    id: 'p1',
+    baseUrl: 'http://127.0.0.1:1',
+    secret: 's',
+    models: [
+      { id: 'hy4flash-free@cn', displayName: 'Hy4 flash · x0.00', contextWindow: 1000 },
+      { id: 'hy4flash-free@intl', displayName: 'Hy4 flash · x0.00', contextWindow: 1000 },
+      { id: 'minimax-m4@global', displayName: 'MiniMax-M4', contextWindow: 1000 },
+      { id: 'plain-model', displayName: 'Plain', contextWindow: 1000 },
+    ],
+  }]
+  const adapter = createLanAdapter({ getPeers: () => peers, logger: console })
+  const models = await adapter.listModels('workbuddy-lan')
+  const names = models.map((m) => m.name)
+
+  check('国内带区域后缀', names.includes('Hy4 flash · x0.00 (国内)'), JSON.stringify(names))
+  check('国际带区域后缀', names.includes('Hy4 flash · x0.00 (国际)'), JSON.stringify(names))
+  check('global 也算国际', names.includes('MiniMax-M4 (国际)'), JSON.stringify(names))
+  check('无后缀的模型不加标记', names.includes('Plain'), JSON.stringify(names))
+  check('没有重名', new Set(names).size === names.length, JSON.stringify(names))
+
+  /* 选中后详情里的名字必须一致，否则界面会显示成另一个模型。 */
+  const resolved = await adapter.resolveModel('workbuddy-lan', 'p1/hy4flash-free@cn')
+  check('resolveModel 名字与清单一致', resolved.name === 'Hy4 flash · x0.00 (国内)', resolved.name)
+}
+
 console.log('\n== OpenAI Chat 流式 + 工具 ==')
 {
   await adminPost('/keys/update', {

@@ -143,7 +143,7 @@ export function createLanAdapter({ getPeers, logger }) {
           out.push({
             provider,
             id: encodeModelId(peer.id, model.id),
-            name: model.displayName ?? model.id,
+            name: displayNameOf(model),
             /*
              * 模态也要在清单里带上：选择器据此决定要不要显示「可发图」，
              * 缺失或被简化成纯文本会让用户以为这个模型不能收图片。
@@ -178,7 +178,7 @@ export function createLanAdapter({ getPeers, logger }) {
       return {
         provider,
         id: model,
-        name: meta.displayName ?? meta.id,
+        name: displayNameOf(meta),
         context: { contextWindow: typeof meta.contextWindow === 'number' ? meta.contextWindow : 128000 },
         ...(typeof meta.maxTokens === 'number' ? { defaultMaxTokens: meta.maxTokens } : {}),
         inputModalities: modalities,
@@ -456,6 +456,43 @@ export function buildChatRequest(modelId, options) {
  *
  * @param message 宿主消息
  */
+/**
+ * 模型在选择器里显示的名字，带上区域后缀。
+ *
+ * 网关给同一模型的两个区域发**完全相同的 display_name**，只有 id 带
+ * `@cn` / `@intl`。直接用 display_name 的话，会话的选择器里会出现两条一模
+ * 一样的「Hy4 flash · x0.00」，用户选中哪一条无从判断 —— 而它们的账号、计费
+ * 和可用性都可能不同。
+ *
+ * 所以把 id 里的区域后缀提到名字上：`Hy4 flash · x0.00 (国内)`。
+ *
+ * @param model 缓存的模型元信息
+ */
+function displayNameOf(model) {
+  const base = typeof model.displayName === 'string' && model.displayName !== ''
+    ? model.displayName
+    : String(model.id ?? '')
+  const region = regionOf(model.id)
+  return region === '' ? base : `${base} (${region})`
+}
+
+/**
+ * 从模型 id 的 `@后缀` 取区域，翻成中文标签。
+ *
+ * 认不出来就返回原后缀本身 —— 新区域上线时至少能区分，不至于又变成同名。
+ *
+ * @param id 模型 id（形如 `hy4flash-free@cn`）
+ */
+function regionOf(id) {
+  const text = typeof id === 'string' ? id : ''
+  const at = text.lastIndexOf('@')
+  if (at < 0 || at === text.length - 1) return ''
+  const suffix = text.slice(at + 1)
+  if (suffix === 'cn') return '国内'
+  if (suffix === 'intl' || suffix === 'global') return '国际'
+  return suffix
+}
+
 /**
  * 取一条 assistant 消息的完整可见文本：思考 + 回答。
  *
